@@ -19,6 +19,9 @@ local originalCharacterParent = localPlayer.Character and localPlayer.Character.
 local driftEnabled = false
 local driftStrength = 5
 local driftConnection = nil
+local superGripEnabled = false
+local superGripStrength = 7
+local superGripConnection = nil
 local isUnloaded = false
 local speedLimitConnection = nil
 local function getVehicleModel(part)
@@ -210,6 +213,45 @@ local function updateDriftLoop()
        if driftConnection then driftConnection:Disconnect(); driftConnection = nil end
     end
 end
+local function updateSuperGrip()
+    if isUnloaded or flightEnabled or driftEnabled then return end
+    local gripSeat = getCurrentVehicleSeat()
+    if not gripSeat then
+        if superGripConnection then superGripConnection:Disconnect(); superGripConnection = nil end
+        return
+    end
+    if gripSeat.Anchored then return end
+
+    local gripVelocity = gripSeat.AssemblyLinearVelocity
+    local flatVel = Vector3.new(gripVelocity.X, 0, gripVelocity.Z)
+    if flatVel.Magnitude < 2 then return end
+
+    local seatCFrame = gripSeat.CFrame
+    local flatLook = Vector3.new(seatCFrame.LookVector.X, 0, seatCFrame.LookVector.Z)
+    local flatRight = Vector3.new(seatCFrame.RightVector.X, 0, seatCFrame.RightVector.Z)
+    if flatLook.Magnitude < 0.01 or flatRight.Magnitude < 0.01 then return end
+    flatLook = flatLook.Unit
+    flatRight = flatRight.Unit
+
+    local forwardSpeed = flatVel:Dot(flatLook)
+    local lateralSpeed = flatVel:Dot(flatRight)
+
+    local damping = math.clamp(superGripStrength * 0.1, 0.1, 1.0)
+    local newLateralSpeed = lateralSpeed * (1 - damping)
+    local newFlatVel = flatLook * forwardSpeed + flatRight * newLateralSpeed
+    gripSeat.AssemblyLinearVelocity = Vector3.new(newFlatVel.X, gripVelocity.Y, newFlatVel.Z)
+
+    local angVel = gripSeat.AssemblyAngularVelocity
+    local angDamp = 1 - math.clamp(superGripStrength * 0.04, 0.05, 0.4)
+    gripSeat.AssemblyAngularVelocity = Vector3.new(angVel.X * angDamp, angVel.Y, angVel.Z * angDamp)
+end
+local function updateSuperGripLoop()
+    if superGripEnabled then
+        if not superGripConnection then superGripConnection = RunService.Heartbeat:Connect(updateSuperGrip) end
+    else
+        if superGripConnection then superGripConnection:Disconnect(); superGripConnection = nil end
+    end
+end
 local Window = Rayfield:CreateWindow({
     Name                = "car speed changer",
     LoadingTitle        = "car speed changer",
@@ -244,6 +286,21 @@ SpeedTab:CreateSlider({
     CurrentValue = 200,
     Flag           = "537E95DF",
     Callback     = function(v) speedLimit = (v == 0) and math.huge or v end,
+})
+SpeedTab:CreateSection("Grip")
+SpeedTab:CreateToggle({
+    Name         = "Super Grip",
+    CurrentValue = false,
+    Flag         = "SUPGRIP1",
+    Callback     = function(v) superGripEnabled = v; updateSuperGripLoop() end,
+})
+SpeedTab:CreateSlider({
+    Name         = "Grip Strength",
+    Range        = {1, 10},
+    Increment    = 1,
+    CurrentValue = 7,
+    Flag         = "SUPGRIP2",
+    Callback     = function(v) superGripStrength = v end,
 })
 SpeedTab:CreateSection("Keybinds")
 SpeedTab:CreateKeybind({
@@ -315,10 +372,12 @@ MiscTab:CreateButton({
        isBraking = false
        flightEnabled = false
        driftEnabled  = false
+       superGripEnabled = false
        if speedLimitConnection        then speedLimitConnection:Disconnect();        speedLimitConnection        = nil end
        if speedConnection        then speedConnection:Disconnect();        speedConnection        = nil end
        if flightConnection        then flightConnection:Disconnect();        flightConnection        = nil end
        if driftConnection        then driftConnection:Disconnect();        driftConnection        = nil end
+       if superGripConnection    then superGripConnection:Disconnect();    superGripConnection    = nil end
        if inputBeganConnection        then inputBeganConnection:Disconnect();        inputBeganConnection        = nil end
        if inputEndedConnection        then inputEndedConnection:Disconnect();        inputEndedConnection        = nil end
        local char = localPlayer.Character
