@@ -1,0 +1,164 @@
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+
+local Physics = require(ReplicatedStorage:WaitForChild("ScooterPhysics"))
+local active = Physics.active
+
+if type(active) ~= "table"
+    or not active.model
+    or not active.model.Parent then
+    warn("Get on your scooter first.")
+    return
+end
+
+local oldSpeed = active.speed
+local oldLock = active.rearLocked
+
+if type(oldSpeed) ~= "number" or type(oldLock) ~= "boolean" then
+    warn("Physics fields unavailable.")
+    return
+end
+
+local TEST_DURATION = 3.2
+local RECORD_DURATION = 7
+local TEST_SPEED = 10
+local SAMPLE_INTERVAL = 0.15
+
+local started = os.clock()
+local lastSample = 0
+local output = {}
+local restored = false
+local finished = false
+
+local function restore()
+    if restored then return end
+    restored = true
+    active.speed = oldSpeed
+    active.rearLocked = oldLock
+end
+
+local function describe(v)
+    local t = typeof(v)
+
+    if t == "number" or t == "boolean"
+        or t == "string" or t == "function" then
+        return tostring(v)
+    end
+
+    if t == "table" then
+        local parts = {}
+        for k, x in pairs(v) do
+            local xt = typeof(x)
+            if xt == "number" or xt == "boolean" or xt == "string" then
+                table.insert(parts, tostring(k) .. "=" .. tostring(x))
+            end
+        end
+        return "{" .. table.concat(parts, ", ") .. "}"
+    end
+
+    return t
+end
+
+local function inspectTracker()
+    local ok, result = pcall(function()
+        local connections = getconnections(RunService.Heartbeat)
+
+        for _, connection in ipairs(connections) do
+            local fn = connection.Function
+
+            if type(fn) == "function"
+                and tostring(fn) == "function: 0x879381d9e0071d8a" then
+
+                local outer = debug.getupvalues(fn)
+                local nestedFn = outer[14]
+
+                if type(nestedFn) ~= "function" then
+                    return "Tracker nested function not found."
+                end
+
+                local nested = debug.getupvalues(nestedFn)
+                local indexes = {18, 19, 20, 21, 22, 23, 24}
+                local lines = {}
+
+                for _, index in ipairs(indexes) do
+                    local helper = nested[index]
+
+                    if type(helper) == "function" then
+                        table.insert(lines, "HELPER " .. index .. " " .. tostring(helper))
+
+                        local values = debug.getupvalues(helper)
+
+                        for upIndex, value in pairs(values) do
+                            table.insert(lines,
+                                "  [" .. tostring(upIndex) .. "] " .. describe(value))
+                        end
+                    end
+                end
+
+                return table.concat(lines, "\n")
+            end
+        end
+
+        return "TrickTracker callback not found."
+    end)
+
+    if ok then return result end
+    return "Inspection error: " .. tostring(result)
+end
+
+print("Manufactured Powerslide starting.")
+print("Speed target:", TEST_SPEED)
+print("Duration:", TEST_DURATION)
+
+local connection
+connection = RunService.Heartbeat:Connect(function()
+    if finished then return end
+
+    local elapsed = os.clock() - started
+
+    if not active.model or not active.model.Parent then
+        restore()
+        finished = true
+        connection:Disconnect()
+        warn("Scooter disappeared.")
+        return
+    end
+
+    -- Keep the proven manufacturing logic unchanged.
+    if elapsed < TEST_DURATION then
+        active.rearLocked = true
+        active.speed = TEST_SPEED
+    else
+        restore()
+    end
+
+    if elapsed - lastSample >= SAMPLE_INTERVAL and elapsed < RECORD_DURATION then
+        lastSample = elapsed
+
+        local report = inspectTracker()
+        table.insert(output,
+            "\nTIME " .. string.format("%.2f", elapsed) ..
+            "\n" .. report
+        )
+
+        print("Captured tracker sample at", string.format("%.2f", elapsed))
+    end
+
+    if elapsed >= RECORD_DURATION then
+        restore()
+        finished = true
+        connection:Disconnect()
+
+        local report = table.concat(output, "\n")
+
+        if setclipboard then
+            pcall(setclipboard, report)
+            print("Results copied to clipboard.")
+        end
+
+        print("Inspection complete. Samples:", #output)
+        if #output == 0 then
+            warn("No samples collected.")
+        end
+    end
+end)
