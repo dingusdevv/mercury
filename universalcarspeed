@@ -1,0 +1,362 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local localPlayer = Players.LocalPlayer
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+local acceleration = 0.01
+local brakeForce = 0.05
+local speedLimit = 200
+local flightSpeed = 1
+local flightEnabled = false
+local isAccelerating = false
+local isBraking = false
+local accelKey = Enum.KeyCode.W
+local brakeKey = Enum.KeyCode.S
+local stopKey = Enum.KeyCode.P
+local flipKey = Enum.KeyCode.F
+local flightConnection, speedConnection = nil, nil
+local originalCharacterParent = localPlayer.Character and localPlayer.Character.Parent
+local driftEnabled = false
+local driftStrength = 5
+local driftConnection = nil
+local isUnloaded = false
+local speedLimitConnection = nil
+local function getVehicleModel(part)
+    return part:FindFirstAncestor(localPlayer.Name .. "'s Car")
+       or (part:FindFirstAncestor("Body") and part:FindFirstAncestor("Body").Parent)
+       or (part:FindFirstAncestor("Misc") and part:FindFirstAncestor("Misc").Parent)
+       or part:FindFirstAncestorWhichIsA("Model")
+end
+local function getCurrentVehicleSeat()
+    local character = localPlayer.Character
+    if not character then return nil end
+    local humanoid = character:FindFirstChildWhichIsA("Humanoid")
+    if not humanoid then return nil end
+    local seatPart = humanoid.SeatPart
+    return (seatPart and seatPart:IsA("VehicleSeat")) and seatPart or nil
+end
+local function applySpeedLimit(seat)
+    if speedLimit == math.huge then return end
+    local velocity = seat.AssemblyLinearVelocity
+    local horizontalVelocity = Vector3.new(velocity.X, 0, velocity.Z)
+    if horizontalVelocity.Magnitude > speedLimit then
+        local clampedVelocity = horizontalVelocity.Unit * speedLimit
+        seat.AssemblyLinearVelocity = Vector3.new(clampedVelocity.X, velocity.Y, clampedVelocity.Z)
+    end
+end
+local function flipVehicle()
+    local vehicleSeat = getCurrentVehicleSeat()
+    if not vehicleSeat then return end
+    local vehicleModel = getVehicleModel(vehicleSeat)
+    if not vehicleModel or not vehicleModel:IsA("Model") then return end
+    if not vehicleModel.PrimaryPart then
+        vehicleModel.PrimaryPart = (vehicleSeat.Parent == vehicleModel and vehicleSeat) or vehicleModel:FindFirstChildWhichIsA("BasePart")
+    end
+    local primaryCFrame = vehicleModel:GetPrimaryPartCFrame()
+    local position = primaryCFrame.Position
+    local flatLookVector = Vector3.new(primaryCFrame.LookVector.X, 0, primaryCFrame.LookVector.Z)
+    if flatLookVector.Magnitude < 0.01 then
+        flatLookVector = Vector3.new(1, 0, 0)
+    else
+        flatLookVector = flatLookVector.Unit
+    end
+    vehicleModel:SetPrimaryPartCFrame(CFrame.new(position + Vector3.new(0, 0.5, 0), position + Vector3.new(0, 0.5, 0) + flatLookVector))
+    vehicleSeat.AssemblyLinearVelocity  = Vector3.new()
+    vehicleSeat.AssemblyAngularVelocity = Vector3.new()
+end
+local function updateSpeed()
+    if isUnloaded then return end
+    local activeSeat = getCurrentVehicleSeat()
+    if not activeSeat then
+       if speedConnection then speedConnection:Disconnect(); speedConnection = nil end
+       return
+    end
+    if flightEnabled then return end
+    if activeSeat.Anchored then return end
+    if isBraking then
+       local currentVelocity = activeSeat.AssemblyLinearVelocity
+       local seatCFrame = activeSeat.CFrame
+       local lookVector = seatCFrame.LookVector
+       local flatVelocity = Vector3.new(currentVelocity.X, 0, currentVelocity.Z)
+
+       local forwardSpeed = flatVelocity:Dot(lookVector)
+       if forwardSpeed > 1 then
+           activeSeat.AssemblyLinearVelocity = currentVelocity * Vector3.new(1 - brakeForce * 2, 1, 1 - brakeForce * 2)
+       elseif forwardSpeed < -0.5 then
+           local reverseAccel = acceleration * 0.5
+           activeSeat.AssemblyLinearVelocity = currentVelocity - lookVector * reverseAccel
+       else
+           activeSeat.AssemblyLinearVelocity = currentVelocity * Vector3.new(1 - brakeForce, 1, 1 - brakeForce)
+       end
+    elseif isAccelerating then
+       local currentVelocity = activeSeat.AssemblyLinearVelocity
+       local seatCFrame = activeSeat.CFrame
+       local lookVector = seatCFrame.LookVector
+       local flatVelocity = Vector3.new(currentVelocity.X, 0, currentVelocity.Z)
+
+       local forwardSpeed = flatVelocity:Dot(lookVector)
+
+       if forwardSpeed < -1 then
+            activeSeat.AssemblyLinearVelocity = currentVelocity * (1 - brakeForce * 3)
+        else
+           activeSeat.AssemblyLinearVelocity = currentVelocity * Vector3.new(1 + acceleration, 1, 1 + acceleration)
+        end
+    else
+       local currentVelocity = activeSeat.AssemblyLinearVelocity
+       activeSeat.AssemblyLinearVelocity = currentVelocity * Vector3.new(1 - brakeForce * 0.1, 1, 1 - brakeForce * 0.1)
+    end
+    applySpeedLimit(activeSeat)
+end
+local function updateSpeedLoop()
+    if isAccelerating or isBraking then
+       if not speedConnection then speedConnection = RunService.Heartbeat:Connect(updateSpeed) end
+    else
+       if speedConnection then speedConnection:Disconnect(); speedConnection = nil end
+    end
+end
+speedLimitConnection = RunService.Heartbeat:Connect(function()
+    if isUnloaded then return end
+    local currentSeat = getCurrentVehicleSeat()
+    if currentSeat then applySpeedLimit(currentSeat) end
+end)
+local function updateFlight()
+    if isUnloaded then return end
+    local playerCharacter = localPlayer.Character
+    if not playerCharacter then return end
+    local vehicleSeat = getCurrentVehicleSeat()
+    if not vehicleSeat then
+       if flightConnection then flightConnection:Disconnect(); flightConnection = nil end
+       return
+    end
+    local vehicleModel = getVehicleModel(vehicleSeat)
+    if not vehicleModel or not vehicleModel:IsA("Model") then return end
+    playerCharacter.Parent = vehicleModel
+    if not vehicleModel.PrimaryPart then
+       vehicleModel.PrimaryPart = (vehicleSeat.Parent == vehicleModel and vehicleSeat) or vehicleModel:FindFirstChildWhichIsA("BasePart")
+    end
+    local moveSpeed = flightSpeed
+    local cameraCFrame = workspace.CurrentCamera.CFrame
+    local primaryCFrame = vehicleModel:GetPrimaryPartCFrame()
+    local moveOffset = Vector3.new(0, 0, 0)
+    if not UserInputService:GetFocusedTextBox() then
+       local rightVector = cameraCFrame.RightVector
+       local camLookVector = cameraCFrame.LookVector
+       if UserInputService:IsKeyDown(Enum.KeyCode.D) then
+           moveOffset = moveOffset + rightVector * moveSpeed
+       end
+       if UserInputService:IsKeyDown(Enum.KeyCode.A) then
+           moveOffset = moveOffset - rightVector * moveSpeed
+       end
+       if UserInputService:IsKeyDown(Enum.KeyCode.W) then
+           moveOffset = moveOffset + camLookVector * moveSpeed
+       end
+       if UserInputService:IsKeyDown(Enum.KeyCode.S) then
+           moveOffset = moveOffset - camLookVector * moveSpeed
+       end
+       if UserInputService:IsKeyDown(Enum.KeyCode.E) then
+           moveOffset = moveOffset + Vector3.new(0, 1, 0) * moveSpeed / 2
+       end
+       if UserInputService:IsKeyDown(Enum.KeyCode.Q) then
+           moveOffset = moveOffset - Vector3.new(0, 1, 0) * moveSpeed / 2
+       end
+    end
+    vehicleModel:SetPrimaryPartCFrame(CFrame.new(primaryCFrame.Position + moveOffset) * (primaryCFrame - primaryCFrame.Position))
+    vehicleSeat.AssemblyLinearVelocity  = Vector3.new()
+    vehicleSeat.AssemblyAngularVelocity = Vector3.new()
+end
+local function updateFlightLoop()
+    if flightEnabled then
+       if not flightConnection then flightConnection = RunService.Heartbeat:Connect(updateFlight) end
+    else
+       if flightConnection then flightConnection:Disconnect(); flightConnection = nil end
+       local char = localPlayer.Character
+       if char then char.Parent = originalCharacterParent or char.Parent end
+    end
+end
+local function updateDrift(dt)
+    if isUnloaded then return end
+    if flightEnabled then return end
+    local driftSeat = getCurrentVehicleSeat()
+    if not driftSeat then
+       if driftConnection then driftConnection:Disconnect(); driftConnection = nil end
+       return
+    end
+    local driftVelocity = driftSeat.AssemblyLinearVelocity
+    local horizontalSpeed = Vector3.new(driftVelocity.X, 0, driftVelocity.Z).Magnitude
+    if horizontalSpeed < 2 then return end
+    local driftCFrame = driftSeat.CFrame
+    local driftLookVector = driftCFrame.LookVector
+    local angularVelocity = driftSeat.AssemblyAngularVelocity
+    local gripFactor = math.clamp(0.003 / driftStrength, 0.0003, 0.003)
+    local driftFlatVel = Vector3.new(driftVelocity.X, 0, driftVelocity.Z)
+    local blendedVelocity = driftFlatVel:Lerp(driftLookVector * horizontalSpeed, gripFactor)
+    driftSeat.AssemblyLinearVelocity = Vector3.new(blendedVelocity.X, driftVelocity.Y, blendedVelocity.Z)
+    local turnRate = math.clamp(driftStrength * 0.06, 0.1, 0.5)
+    local maxAngularY = 4.0
+    local newAngularY = angularVelocity.Y
+    if UserInputService:IsKeyDown(Enum.KeyCode.A) then
+       newAngularY = math.clamp(newAngularY + turnRate, -maxAngularY, maxAngularY)
+    elseif UserInputService:IsKeyDown(Enum.KeyCode.D) then
+       newAngularY = math.clamp(newAngularY - turnRate, -maxAngularY, maxAngularY)
+    else
+       newAngularY = newAngularY * 0.80
+    end
+    driftSeat.AssemblyAngularVelocity = Vector3.new(angularVelocity.X * 0.85, newAngularY, angularVelocity.Z * 0.85)
+end
+local function updateDriftLoop()
+    if driftEnabled then
+       if not driftConnection then driftConnection = RunService.Heartbeat:Connect(updateDrift) end
+    else
+       if driftConnection then driftConnection:Disconnect(); driftConnection = nil end
+    end
+end
+local Window = Rayfield:CreateWindow({
+    Name                = "car speed changer",
+    LoadingTitle        = "car speed changer",
+    LoadingSubtitle     = "probably skidded",
+    ConfigurationSaving = { Enabled = false },
+    KeySystem           = false,
+})
+local SpeedTab  = Window:CreateTab("Speed",  "gauge")
+local FlightTab = Window:CreateTab("Flight", "plane")
+local MiscTab   = Window:CreateTab("Misc",   "wrench")
+SpeedTab:CreateSection("Speed Controls")
+SpeedTab:CreateSlider({
+    Name         = "Acceleration",
+    Range        = {0, 500},
+    Increment    = 1,
+    CurrentValue = 10,
+    Flag           = "CCA2D33D",
+    Callback     = function(v) acceleration = v / 1000 end,
+})
+SpeedTab:CreateSlider({
+    Name         = "Brake Force",
+    Range        = {0, 300},
+    Increment    = 1,
+    CurrentValue = 50,
+    Flag           = "40C2D002",
+    Callback     = function(v) brakeForce = v / 1000 end,
+})
+SpeedTab:CreateSlider({
+    Name         = "Speed Limiter  (0 = unlimited)",
+    Range        = {0, 1000},
+    Increment    = 1,
+    CurrentValue = 200,
+    Flag           = "537E95DF",
+    Callback     = function(v) speedLimit = (v == 0) and math.huge or v end,
+})
+SpeedTab:CreateSection("Keybinds")
+SpeedTab:CreateKeybind({
+    Name           = "Acceleration Key  (hold)",
+    CurrentKeybind = "W",
+    HoldToInteract = false,
+    Flag           = "32933106",
+    Callback       = function(v) if typeof(v) == "string" then accelKey = Enum.KeyCode[v] or accelKey end end,
+})
+SpeedTab:CreateKeybind({
+    Name           = "Brake Key  (hold)",
+    CurrentKeybind = "S",
+    HoldToInteract = false,
+    Flag           = "3DA0FBAC",
+    Callback       = function(v) if typeof(v) == "string" then brakeKey = Enum.KeyCode[v] or brakeKey end end,
+})
+SpeedTab:CreateKeybind({
+    Name           = "Stop Vehicle",
+    CurrentKeybind = "P",
+    HoldToInteract = false,
+    Flag           = "3180FAB2",
+    Callback       = function(v) if typeof(v) == "string" then stopKey = Enum.KeyCode[v] or stopKey end end,
+ })
+ SpeedTab:CreateKeybind({
+    Name           = "Flip Vehicle",
+    CurrentKeybind = "F",
+    HoldToInteract = false,
+    Flag           = "D2A3056A",
+    Callback       = function(v) if typeof(v) == "string" then flipKey = Enum.KeyCode[v] or flipKey end end,
+ })
+FlightTab:CreateSection("Flight Controls")
+FlightTab:CreateToggle({
+    Name         = "Flight Enabled",
+    CurrentValue = false,
+    Flag           = "F09DB22F",
+    Callback     = function(v) flightEnabled = v; updateFlightLoop() end,
+})
+FlightTab:CreateSlider({
+    Name         = "Flight Speed",
+    Range        = {0, 800},
+    Increment    = 1,
+    CurrentValue = 100,
+    Flag           = "1D84BD1C",
+    Callback     = function(v) flightSpeed = v / 100 end,
+})
+FlightTab:CreateSection("Controls")
+FlightTab:CreateLabel("|  Q = down  |  E = up |")
+MiscTab:CreateSection("Drift")
+ MiscTab:CreateToggle({
+    Name         = "Drift Mode",
+    CurrentValue = false,
+    Flag           = "4AE5CFBC",
+    Callback     = function(v) driftEnabled = v; updateDriftLoop() end,
+ })
+ MiscTab:CreateSlider({
+    Name         = "Drift Strength",
+    Range        = {1, 10},
+    Increment    = 1,
+    CurrentValue = 5,
+    Flag           = "79FAA723",
+    Callback     = function(v) driftStrength = v end,
+ })
+MiscTab:CreateSection("unload")
+MiscTab:CreateButton({
+    Name     = "unload",
+    Callback = function()
+       isUnloaded = true
+       isAccelerating = false
+       isBraking = false
+       flightEnabled = false
+       driftEnabled  = false
+       if speedLimitConnection        then speedLimitConnection:Disconnect();        speedLimitConnection        = nil end
+       if speedConnection        then speedConnection:Disconnect();        speedConnection        = nil end
+       if flightConnection        then flightConnection:Disconnect();        flightConnection        = nil end
+       if driftConnection        then driftConnection:Disconnect();        driftConnection        = nil end
+       if inputBeganConnection        then inputBeganConnection:Disconnect();        inputBeganConnection        = nil end
+       if inputEndedConnection        then inputEndedConnection:Disconnect();        inputEndedConnection        = nil end
+       local char = localPlayer.Character
+       if char then char.Parent = originalCharacterParent or char.Parent end
+
+       local currentVehicleSeat = getCurrentVehicleSeat()
+       if currentVehicleSeat then
+           currentVehicleSeat.Throttle = 0
+           currentVehicleSeat.Steer = 0
+           currentVehicleSeat.AssemblyLinearVelocity = Vector3.new()
+           currentVehicleSeat.AssemblyAngularVelocity = Vector3.new()
+       end
+
+       Rayfield:Destroy()
+    end,
+})
+local inputBeganConnection = UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if isUnloaded then return end
+    if gameProcessed then return end
+    if input.KeyCode == accelKey then
+       isAccelerating = true; updateSpeedLoop()
+    elseif input.KeyCode == brakeKey then
+       isBraking = true; updateSpeedLoop()
+    elseif input.KeyCode == stopKey then
+        local activeSeat = getCurrentVehicleSeat()
+        if activeSeat and not activeSeat.Anchored then
+            activeSeat.AssemblyLinearVelocity  = Vector3.new()
+            activeSeat.AssemblyAngularVelocity = Vector3.new()
+        end
+    elseif input.KeyCode == flipKey then
+        flipVehicle()
+    end
+end)
+local inputEndedConnection = UserInputService.InputEnded:Connect(function(input)
+    if isUnloaded then return end
+    if input.KeyCode == accelKey then
+       isAccelerating = false; updateSpeedLoop()
+    elseif input.KeyCode == brakeKey then
+       isBraking = false; updateSpeedLoop()
+    end
+end)
