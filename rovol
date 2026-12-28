@@ -1466,8 +1466,8 @@ local function streamFullSnapshot()
 			return
 		end
 		if isStreamableClass(inst) and inst ~= Workspace.Terrain and not isSkippedCharacter(inst) then
-			local serialized = serializeInstance(inst)
-			if serialized then
+			local okSer, serialized = pcall(serializeInstance, inst)
+			if okSer and serialized then
 				if inst:IsA("Model") or inst:IsA("Folder") or inst:IsA("Configuration") or inst:IsA("Tool") or inst:IsA("Accoutrement") then
 					containers[#containers + 1] = serialized
 				elseif inst:IsA("BasePart") then
@@ -1528,8 +1528,8 @@ local function streamFullSnapshot()
 			for _, desc in ipairs(pgui:GetDescendants()) do
 				if not running or not activeSocket or myGen ~= snapshotGen then return end
 				if desc.Name ~= "RoVolutionHUD" and isStreamableClass(desc) then
-					local s = serializeInstance(desc)
-					if s then uiItems[#uiItems + 1] = s end
+					local okS, s = pcall(serializeInstance, desc)
+					if okS and s then uiItems[#uiItems + 1] = s end
 				end
 			end
 		end
@@ -1663,7 +1663,7 @@ local function handleServerMessage(raw)
 	if msg.type == "player_move" then
 		applyPlayerMove(msg)
 	elseif msg.type == "request_snapshot" then
-		task.spawn(streamFullSnapshot)
+		task.spawn(function() local ok, err = pcall(streamFullSnapshot) if not ok then warn("[RoVolution Client] Snapshot failed:", tostring(err)) end end)
 	elseif msg.type == "ui_text" then
 		local tb = msg.id and idToInstance[tostring(msg.id)]
 		if tb and tb:IsA("TextBox") then
@@ -1786,20 +1786,40 @@ local function hookLiveStreaming()
 			end
 
 			if addHead <= addTail then
-				local batch = {}
+				local bContainers, bParts, bAttachments, bExtras, bUi = {}, {}, {}, {}, {}
+				local pgui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+				local cgFolder = nil
+				pcall(function() cgFolder = CoreGui:FindFirstChild(CONFIG.ALLOWED_COREGUI_FOLDER) end)
 				while true do
 					local inst = popAdd()
 					if not inst then break end
-					if inst.Parent and not isSkippedCharacter(inst) then
-						local serialized = serializeInstance(inst)
-						if serialized then
-							batch[#batch + 1] = serialized
+					local okItem, errOrNil = pcall(function()
+						if inst.Parent and not isSkippedCharacter(inst) then
+							local serialized = serializeInstance(inst)
+							if serialized then
+								if (pgui and inst:IsDescendantOf(pgui)) or (cgFolder and inst:IsDescendantOf(cgFolder)) then
+									bUi[#bUi + 1] = serialized
+								elseif inst:IsA("Model") or inst:IsA("Folder") or inst:IsA("Configuration") or inst:IsA("Tool") or inst:IsA("Accoutrement") then
+									bContainers[#bContainers + 1] = serialized
+								elseif inst:IsA("BasePart") then
+									bParts[#bParts + 1] = serialized
+								elseif inst:IsA("Attachment") or inst:IsA("Bone") then
+									bAttachments[#bAttachments + 1] = serialized
+								else
+									bExtras[#bExtras + 1] = serialized
+								end
+							end
 						end
+					end)
+					if not okItem then
+						warn("[RoVolution Client] Live serialize error:", tostring(errOrNil))
 					end
 				end
-				if #batch > 0 then
-					sendChunkedItems(batch, snapshotGen)
-				end
+				if #bContainers > 0 then sendChunkedItems(bContainers, snapshotGen) end
+				if #bParts > 0 then sendChunkedItems(bParts, snapshotGen) end
+				if #bAttachments > 0 then sendChunkedItems(bAttachments, snapshotGen) end
+				if #bExtras > 0 then sendChunkedItems(bExtras, snapshotGen) end
+				if #bUi > 0 then sendChunkedItems(bUi, snapshotGen) end
 			end
 
 			if #removeQueue > 0 then
@@ -2009,7 +2029,7 @@ task.spawn(function()
 			activeSocket = ws
 			print("[RoVolution Client] Connected using " .. ws.kind)
 			hookLiveStreaming()
-			task.spawn(streamFullSnapshot)
+			task.spawn(function() local ok, err = pcall(streamFullSnapshot) if not ok then warn("[RoVolution Client] Snapshot failed:", tostring(err)) end end)
 
 			while running and not closedEvent do
 				task.wait(0.25)
