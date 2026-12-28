@@ -205,7 +205,7 @@ local function isStreamableClass(inst)
 	if inst:IsA("Humanoid") then
 		return true
 	end
-	if inst:IsA("SelectionBox") or inst:IsA("SelectionSphere") or inst:IsA("ForceField") then
+	if inst:IsA("SelectionBox") or inst:IsA("SelectionSphere") or inst:IsA("ForceField") or inst:IsA("ProximityPrompt") then
 		return true
 	end
 	if inst:IsA("RopeConstraint") or inst:IsA("RodConstraint") or inst:IsA("SpringConstraint") then
@@ -385,6 +385,8 @@ local WATCHED_EXTRA_PROPS = {
 	Face = true, DisplayOrder = true,
 	Scale = true, GroupTransparency = true, GroupColor3 = true,
 	PlaceholderText = true, PlaceholderColor3 = true,
+	ActionText = true, ObjectText = true, HoldDuration = true,
+	MaxActivationDistance = true, RequiresLineOfSight = true,
 }
 
 local function watchInstanceChanges(inst)
@@ -397,7 +399,7 @@ local function watchInstanceChanges(inst)
 				markDirty(inst)
 			end
 		end)
-	elseif inst:IsA("Light") or inst:IsA("Decal") or inst:IsA("Texture") or inst:IsA("Fire") or inst:IsA("Smoke") or inst:IsA("Sparkles") or inst:IsA("ParticleEmitter") or inst:IsA("Highlight") or inst:IsA("GuiObject") or inst:IsA("LayerCollector") or inst:IsA("UIScale") then
+	elseif inst:IsA("Light") or inst:IsA("Decal") or inst:IsA("Texture") or inst:IsA("Fire") or inst:IsA("Smoke") or inst:IsA("Sparkles") or inst:IsA("ParticleEmitter") or inst:IsA("Highlight") or inst:IsA("GuiObject") or inst:IsA("LayerCollector") or inst:IsA("UIScale") or inst:IsA("ProximityPrompt") then
 		propConns[inst] = inst.Changed:Connect(function(prop)
 			if WATCHED_EXTRA_PROPS[prop] then
 				markDirty(inst)
@@ -873,6 +875,16 @@ local function serializeInstance(inst)
 		data.dm = inst.DepthMode.Name
 	elseif inst:IsA("UIScale") then
 								patches[#patches + 1] = { id = id, scale = round3(inst.Scale) }
+							elseif inst:IsA("ProximityPrompt") then
+								patches[#patches + 1] = {
+									id = id,
+									enabled = inst.Enabled,
+									at = sanitizeString(inst.ActionText),
+									ot = sanitizeString(inst.ObjectText),
+									hd = round2(inst.HoldDuration),
+									md = round2(inst.MaxActivationDistance),
+									rl = inst.RequiresLineOfSight,
+								}
 							elseif inst:IsA("ScreenGui") then
 		data.en = inst.Enabled
 		data.do_ = inst.DisplayOrder
@@ -1021,6 +1033,19 @@ local function serializeInstance(inst)
 	elseif inst:IsA("Humanoid") then
 		data.dn = inst.DisplayName
 		data.rt = inst.RigType.Name
+	elseif inst:IsA("ProximityPrompt") then
+		data.en = inst.Enabled
+		data.at = sanitizeString(inst.ActionText)
+		data.ot = sanitizeString(inst.ObjectText)
+		data.hd = round2(inst.HoldDuration)
+		data.md = round2(inst.MaxActivationDistance)
+		data.kc = inst.KeyboardKeyCode.Name
+		data.gc = inst.GamepadKeyCode.Name
+		data.rl = inst.RequiresLineOfSight
+		data.cp = inst.ClickablePrompt
+		data.st = inst.Style.Name
+		data.ex = inst.Exclusivity.Name
+		data.uo = { round2(inst.UIOffset.X), round2(inst.UIOffset.Y) }
 	elseif inst:IsA("SelectionBox") then
 		data.co = serializeColor(inst.Color3)
 		data.tr = round3(inst.Transparency)
@@ -1675,6 +1700,13 @@ local function handleServerMessage(raw)
 					pcall(firesignal, tb.FocusLost, true)
 				end
 				pcall(function() tb:ReleaseFocus(true) end)
+			end
+		end
+	elseif msg.type == "proximity_prompt" then
+		local pp = msg.id and idToInstance[tostring(msg.id)]
+		if pp and pp:IsA("ProximityPrompt") then
+			if type(fireproximityprompt) == "function" then
+				pcall(fireproximityprompt, pp)
 			end
 		end
 	elseif msg.type == "ui_click" then
