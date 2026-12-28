@@ -20,6 +20,7 @@ local CONFIG = {
 	ZERO_VELOCITY = true,
 	RECONNECT_DELAY = 2,
 	STREAM_LIVE_CHANGES = true,
+	WATCH_PART_CHANGES = true,       -- Event-driven realtime watcher for anchored & unanchored parts/lights/decals
 	INCLUDE_OTHER_PLAYERS = true,   -- Set true if you also want other player rigs streamed
 	STREAM_TERRAIN = true,           -- Stream Terrain water properties, Clouds, and voxels
 	TERRAIN_CHUNK_VOXELS = 32,       -- Voxels per chunk edge (multiple of 4; 32 = 128 studs)
@@ -44,7 +45,46 @@ local addQueuedSet = {}
 
 local removeQueue = {}
 local trackedParts = {}
+local propConns = {}       -- inst -> RBXScriptConnection for realtime .Changed watching
+local dirtyQueue = {}      -- O(1) FIFO queue of instances whose properties changed
+local dirtyHead = 1
+local dirtyTail = 0
+local dirtySet = {}
 local sentTerrainKeys = {}
+
+local function markDirty(inst)
+	if dirtySet[inst] then return end
+	dirtySet[inst] = true
+	dirtyTail += 1
+	dirtyQueue[dirtyTail] = inst
+end
+
+local function popDirty()
+	if dirtyHead > dirtyTail then return nil end
+	local inst = dirtyQueue[dirtyHead]
+	dirtyQueue[dirtyHead] = nil
+	dirtyHead += 1
+	if dirtyHead > dirtyTail then
+		dirtyHead = 1
+		dirtyTail = 0
+	end
+	dirtySet[inst] = nil
+	return inst
+end
+
+local function clearDirtyQueue()
+	table.clear(dirtyQueue)
+	table.clear(dirtySet)
+	dirtyHead = 1
+	dirtyTail = 0
+end
+
+local function clearPropConns()
+	for _, conn in pairs(propConns) do
+		pcall(function() conn:Disconnect() end)
+	end
+	table.clear(propConns)
+end
 
 local function queueAdd(inst)
 	if addQueuedSet[inst] then
@@ -87,6 +127,20 @@ local function getOrCreateId(inst)
 	instanceToId[inst] = id
 	idToInstance[id] = inst
 	return id
+end
+
+local function isOtherPlayerDescendant(inst)
+	local ancestor = inst
+	while ancestor and ancestor ~= Workspace do
+		if ancestor:IsA("Model") then
+			local plr = Players:GetPlayerFromCharacter(ancestor)
+			if plr and plr ~= LocalPlayer then
+				return true
+			end
+		end
+		ancestor = ancestor.Parent
+	end
+	return false
 end
 
 local function isSkippedCharacter(inst)
@@ -139,7 +193,7 @@ local function isStreamableClass(inst)
 	if inst:IsA("UIListLayout") or inst:IsA("UIGridLayout") or inst:IsA("UIPadding") then
 		return true
 	end
-	if inst:IsA("Tool") or inst:IsA("Accessory") or inst:IsA("Shirt") or inst:IsA("Pants") or inst:IsA("BodyColors") then
+	if inst:IsA("Tool") or inst:IsA("Accoutrement") or inst:IsA("Shirt") or inst:IsA("Pants") or inst:IsA("BodyColors") then
 		return true
 	end
 	if inst:IsA("Humanoid") then
@@ -236,12 +290,47 @@ local function safeGet(inst, prop)
 	return nil
 end
 
+local WATCHED_PART_PROPS = {
+	CFrame = true, Position = true, Orientation = true,
+	Size = true, Color = true, BrickColor = true,
+	Material = true, MaterialVariant = true,
+	Transparency = true, Reflectance = true,
+	CanCollide = true, CastShadow = true, Shape = true,
+}
+
+local WATCHED_EXTRA_PROPS = {
+	Enabled = true, Color = true, Color3 = true,
+	Brightness = true, Range = true, Transparency = true,
+	Texture = true, FillColor = true, OutlineColor = true,
+	FillTransparency = true, OutlineTransparency = true,
+	Rate = true, Heat = true, Size = true, Opacity = true,
+}
+
+local function watchInstanceChanges(inst)
+	if not CONFIG.WATCH_PART_CHANGES or propConns[inst] then
+		return
+	end
+	if inst:IsA("BasePart") and not inst:IsA("Terrain") then
+		propConns[inst] = inst.Changed:Connect(function(prop)
+			if WATCHED_PART_PROPS[prop] then
+				markDirty(inst)
+			end
+		end)
+	elseif inst:IsA("Light") or inst:IsA("Decal") or inst:IsA("Texture") or inst:IsA("Fire") or inst:IsA("Smoke") or inst:IsA("Sparkles") or inst:IsA("ParticleEmitter") or inst:IsA("Highlight") then
+		propConns[inst] = inst.Changed:Connect(function(prop)
+			if WATCHED_EXTRA_PROPS[prop] then
+				markDirty(inst)
+			end
+		end)
+	end
+end
+
 local function trackDynamicPart(inst)
 	if not CONFIG.STREAM_LIVE_CHANGES then
 		return
 	end
 	if inst:IsA("BasePart") and not inst:IsA("Terrain") then
-		if not inst.Anchored then
+		if not inst.Anchored or isOtherPlayerDescendant(inst) then
 			trackedParts[inst] = {
 				lastCF = inst.CFrame,
 				lastTrans = inst.Transparency,
@@ -249,6 +338,7 @@ local function trackDynamicPart(inst)
 			}
 		end
 	end
+	watchInstanceChanges(inst)
 end
 
 local function serializeInstance(inst)
@@ -574,6 +664,10 @@ local function serializeInstance(inst)
 		if inst.Attachment0 then data.a0 = getOrCreateId(inst.Attachment0) end
 		if inst.Attachment1 then data.a1 = getOrCreateId(inst.Attachment1) end
 		data.th = round2(safeGet(inst, "Thickness") or 0.1)
+	end
+
+	if not inst:IsA("BasePart") then
+		watchInstanceChanges(inst)
 	end
 
 	return data
@@ -971,6 +1065,8 @@ local function streamFullSnapshot()
 	table.clear(removeQueue)
 	table.clear(sentTerrainKeys)
 	clearAddQueue()
+	clearPropConns()
+	clearDirtyQueue()
 	nextId = 1
 
 	local focusPos = getFocusPosition()
@@ -996,7 +1092,7 @@ local function streamFullSnapshot()
 		if isStreamableClass(inst) and inst ~= Workspace.Terrain and not isSkippedCharacter(inst) then
 			local serialized = serializeInstance(inst)
 			if serialized then
-				if inst:IsA("Model") or inst:IsA("Folder") or inst:IsA("Configuration") or inst:IsA("Tool") or inst:IsA("Accessory") then
+				if inst:IsA("Model") or inst:IsA("Folder") or inst:IsA("Configuration") or inst:IsA("Tool") or inst:IsA("Accoutrement") then
 					containers[#containers + 1] = serialized
 				elseif inst:IsA("BasePart") then
 					parts[#parts + 1] = {
@@ -1030,6 +1126,14 @@ local function streamFullSnapshot()
 	print(string.format("[RoVolution Client] Streaming ALL %d instances + Lighting/Terrain to Studio...", totalCount))
 
 	sendJson({ type = "world_snapshot_start", total = totalCount })
+	if LocalPlayer then
+		sendJson({
+			type = "client_avatar",
+			userId = LocalPlayer.UserId,
+			name = LocalPlayer.Name,
+			displayName = LocalPlayer.DisplayName,
+		})
+	end
 	sendJson({ type = "lighting_update", lighting = serializeLighting() })
 	sendJson({ type = "lighting_children_update", items = serializeLightingChildren() })
 
@@ -1129,6 +1233,8 @@ local function clearConnections()
 		end)
 	end
 	table.clear(connections)
+	clearPropConns()
+	clearDirtyQueue()
 end
 
 local function hookLiveStreaming()
@@ -1147,6 +1253,11 @@ local function hookLiveStreaming()
 			return
 		end
 		trackedParts[inst] = nil
+		if propConns[inst] then
+			pcall(function() propConns[inst]:Disconnect() end)
+			propConns[inst] = nil
+		end
+		dirtySet[inst] = nil
 		local id = instanceToId[inst]
 		if id then
 			instanceToId[inst] = nil
@@ -1202,6 +1313,82 @@ local function hookLiveStreaming()
 			end
 		end
 	end)
+
+	-- Realtime property-change flusher (anchored & unanchored parts, lights, decals, effects)
+	if CONFIG.WATCH_PART_CHANGES then
+		task.spawn(function()
+			while running and activeSocket do
+				task.wait(0.08)
+				if not activeSocket then break end
+				if dirtyHead <= dirtyTail then
+					local patches = {}
+					while true do
+						local inst = popDirty()
+						if not inst then break end
+						local id = instanceToId[inst]
+						if id and inst.Parent then
+							if inst:IsA("BasePart") then
+								local patch = {
+									id = id,
+									cframe = serializeCFrame(inst.CFrame),
+									size = serializeVector3(inst.Size),
+									color = serializeColor(inst.Color),
+									material = inst.Material.Name,
+									transparency = round3(inst.Transparency),
+									reflectance = round3(inst.Reflectance),
+									canCollide = inst.CanCollide,
+									castShadow = inst.CastShadow,
+								}
+								local mv = safeGet(inst, "MaterialVariant")
+								if type(mv) == "string" then patch.materialVariant = mv end
+								if inst:IsA("Part") then patch.shape = inst.Shape.Name end
+								patches[#patches + 1] = patch
+							elseif inst:IsA("Light") then
+								patches[#patches + 1] = {
+									id = id,
+									enabled = inst.Enabled,
+									color = serializeColor(inst.Color),
+									brightness = round2(inst.Brightness),
+									range = round2(inst.Range),
+								}
+							elseif inst:IsA("Decal") or inst:IsA("Texture") then
+								patches[#patches + 1] = {
+									id = id,
+									texture = inst.Texture,
+									color = serializeColor(inst.Color3),
+									transparency = round3(inst.Transparency),
+								}
+							elseif inst:IsA("Highlight") then
+								patches[#patches + 1] = {
+									id = id,
+									enabled = inst.Enabled,
+									fillColor = serializeColor(inst.FillColor),
+									fillTransparency = round3(inst.FillTransparency),
+									outlineColor = serializeColor(inst.OutlineColor),
+									outlineTransparency = round3(inst.OutlineTransparency),
+								}
+							elseif inst:IsA("Fire") or inst:IsA("Smoke") or inst:IsA("Sparkles") or inst:IsA("ParticleEmitter") then
+								patches[#patches + 1] = {
+									id = id,
+									enabled = inst.Enabled,
+								}
+							end
+						end
+					end
+					if #patches > 0 then
+						for i = 1, #patches, 250 do
+							local last = math.min(i + 249, #patches)
+							local sub = table.create(last - i + 1)
+							for j = i, last do
+								sub[#sub + 1] = patches[j]
+							end
+							sendJson({ type = "update_batch", items = sub })
+						end
+					end
+				end
+			end
+		end)
+	end
 
 	-- Dynamic unanchored part updates (no 80-part cap!)
 	if CONFIG.STREAM_LIVE_CHANGES then
