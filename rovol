@@ -496,9 +496,11 @@ local function analyzeUnionShape(inst)
 
 	if not centerHit then
 		-- Cast 8 horizontal radial rays OUTWARD from center and INWARD from outside
-		-- This hits arbitrarily thin circular rings & pit rims with exact precision!
+		-- Only treat as a circular ring / circular hole when the radii are actually circular!
 		local sumInner, foundInner = 0, 0
+		local minInner, maxInner = math.huge, 0
 		local sumOuter, foundOuter = 0, 0
+		local minOuter, maxOuter = math.huge, 0
 		local maxR = math.sqrt(hx * hx + hz * hz) + 2
 		for i = 0, 7 do
 			local angle = (i / 8) * math.pi * 2
@@ -519,6 +521,8 @@ local function analyzeUnionShape(inst)
 				end
 				sumInner += rDist
 				foundInner += 1
+				if rDist < minInner then minInner = rDist end
+				if rDist > maxInner then maxInner = rDist end
 			end
 
 			local startDist = maxR
@@ -537,20 +541,29 @@ local function analyzeUnionShape(inst)
 				end
 				sumOuter += rDist
 				foundOuter += 1
+				if rDist < minOuter then minOuter = rDist end
+				if rDist > maxOuter then maxOuter = rDist end
 			end
 		end
 
-		if foundInner >= 4 and (cornerHits >= 3 or foundInner >= 5) then
+		local aspect = math.max(hx, hz) / math.max(0.01, math.min(hx, hz))
+		local innerIsCircular = (foundInner >= 6 and minInner > 0 and (maxInner / minInner) <= 1.15)
+		local outerIsCircular = (foundOuter >= 6 and minOuter > 0 and (maxOuter / minOuter) <= 1.15)
+
+		-- Square/rectangular slab with a circular hole (e.g. pit ground) OR true circular ring (e.g. red rim)
+		if innerIsCircular then
 			local avgInner = sumInner / foundInner
-			local avgOuter = (foundOuter >= 4) and (sumOuter / foundOuter) or math.min(hx, hz)
-			local isRing = (cornerHits == 0 and foundInner >= 5)
-			result = {
-				kind = "hole",
-				r = round3(math.max(0.25, avgInner)),
-				orad = isRing and round3(math.max(avgInner + 0.1, avgOuter)) or nil,
-				isRing = isRing,
-				axis = axis,
-			}
+			local avgOuter = (foundOuter >= 6) and (sumOuter / foundOuter) or math.min(hx, hz)
+			local isRing = (cornerHits == 0 and outerIsCircular and aspect <= 1.12)
+			if isRing or cornerHits >= 3 then
+				result = {
+					kind = "hole",
+					r = round3(math.max(0.25, avgInner)),
+					orad = isRing and round3(math.max(avgInner + 0.1, avgOuter)) or nil,
+					isRing = isRing,
+					axis = axis,
+				}
+			end
 		end
 	end
 
@@ -576,7 +589,7 @@ local function analyzeUnionShape(inst)
 
 	-- 3. Fallback: column-height scan along thin axis with greedy horizontal merging
 	if not result then
-		local n = math.clamp(CONFIG.UNION_VOXEL_RES or 6, 4, 10)
+		local n = math.clamp(CONFIG.UNION_VOXEL_RES or 10, 4, 16)
 		local spanX, spanY, spanZ = hx * 2, hy * 2, hz * 2
 		local cellX = spanX / n
 		local cellZ = spanZ / n
