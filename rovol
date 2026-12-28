@@ -1,15 +1,3 @@
---[[
-	RoVolution Executor Client
-	--------------------------
-	Streams Workspace assets & Lighting to the RoVolution relay server on port 3000
-	over a persistent WebSocket (no GetAsync/PostAsync polling!).
-
-	Also listens for `player_move` updates from Roblox Studio and moves this client's
-	LocalPlayer character (or camera) to match.
-
-	Re-executing this script cleanly shuts down the previous session.
-]]
-
 if _G.RoVolutionStop then
 	pcall(_G.RoVolutionStop)
 end
@@ -22,16 +10,22 @@ local Lighting = game:GetService("Lighting")
 local LocalPlayer = Players.LocalPlayer
 
 local CONFIG = {
-	WS_URL = "ws://192.168.0.26:3000/?role=executor",
-	CHUNK_SIZE = 40,          -- Instances per WebSocket message during snapshot
-	CHUNK_DELAY = 0.02,       -- Yield between chunks so the executor client never freezes
-	MAX_INSTANCES = 5000,     -- Safety limit for huge games
-	SYNC_MODE = "character",  -- "character" (moves HumanoidRootPart) or "camera"
-	ZERO_VELOCITY = true,     -- Zero linear/angular velocity when teleporting from Studio
-	RECONNECT_DELAY = 3,      -- Seconds before retrying if disconnected
-	STREAM_LIGHTS = true,
-	STREAM_DECALS = true,
-	STREAM_MESHES = true,
+	WS_URL = "ws://192.168.0.26:3000/?role=client",
+	CHUNK_MAX_ITEMS = 400,           -- Max instances per WebSocket frame
+	CHUNK_MAX_BYTES = 256 * 1024,    -- Target max JSON bytes per WebSocket frame
+	FRAME_BUDGET_MS = 10,            -- Serialize budget per frame so client stays responsive
+	LIVE_FLUSH_INTERVAL = 0.05,      -- Fast live flush for StreamingEnabled / new spawns
+	PART_SYNC_INTERVAL = 0.15,       -- Live unanchored / dynamic part sync interval
+	SYNC_MODE = "character",         -- "character" or "camera"
+	ZERO_VELOCITY = true,
+	RECONNECT_DELAY = 2,
+	STREAM_LIVE_CHANGES = true,
+	INCLUDE_OTHER_PLAYERS = false,   -- Set true if you also want other player rigs streamed
+	STREAM_TERRAIN = true,           -- Stream Terrain water properties, Clouds, and voxels
+	TERRAIN_CHUNK_VOXELS = 32,       -- Voxels per chunk edge (multiple of 4; 32 = 128 studs)
+	TERRAIN_RADIUS_CHUNKS = 3,       -- Streams (2*R+1)^2 horizontal chunks around focus pos
+	TERRAIN_MIN_Y = -64,             -- Min terrain Y in studs (aligned to 4)
+	TERRAIN_MAX_Y = 256,             -- Max terrain Y in studs (aligned to 4)
 }
 
 local running = true
@@ -40,6 +34,48 @@ local connections = {}
 local instanceToId = {}
 local idToInstance = {}
 local nextId = 1
+local snapshotGen = 0
+
+-- O(1) FIFO queue for DescendantAdded
+local addQueue = {}
+local addHead = 1
+local addTail = 0
+local addQueuedSet = {}
+
+local removeQueue = {}
+local trackedParts = {}
+local sentTerrainKeys = {}
+
+local function queueAdd(inst)
+	if addQueuedSet[inst] then
+		return
+	end
+	addQueuedSet[inst] = true
+	addTail += 1
+	addQueue[addTail] = inst
+end
+
+local function popAdd()
+	if addHead > addTail then
+		return nil
+	end
+	local inst = addQueue[addHead]
+	addQueue[addHead] = nil
+	addHead += 1
+	if addHead > addTail then
+		addHead = 1
+		addTail = 0
+	end
+	addQueuedSet[inst] = nil
+	return inst
+end
+
+local function clearAddQueue()
+	table.clear(addQueue)
+	table.clear(addQueuedSet)
+	addHead = 1
+	addTail = 0
+end
 
 local function getOrCreateId(inst)
 	local existing = instanceToId[inst]
@@ -53,11 +89,16 @@ local function getOrCreateId(inst)
 	return id
 end
 
-local function isCharacterDescendant(inst)
+local function isSkippedCharacter(inst)
 	local ancestor = inst
 	while ancestor and ancestor ~= Workspace do
-		if ancestor:IsA("Model") and Players:GetPlayerFromCharacter(ancestor) then
-			return true
+		if ancestor:IsA("Model") then
+			local plr = Players:GetPlayerFromCharacter(ancestor)
+			if plr then
+				if plr == LocalPlayer or not CONFIG.INCLUDE_OTHER_PLAYERS then
+					return true
+				end
+			end
 		end
 		ancestor = ancestor.Parent
 	end
@@ -68,27 +109,71 @@ local function isStreamableClass(inst)
 	if inst:IsA("BasePart") then
 		return not inst:IsA("Terrain")
 	end
-	if inst:IsA("Model") or inst:IsA("Folder") then
+	if inst:IsA("Model") or inst:IsA("Folder") or inst:IsA("Configuration") then
 		return true
 	end
-	if CONFIG.STREAM_DECALS and (inst:IsA("Decal") or inst:IsA("Texture")) then
+	if inst:IsA("Decal") or inst:IsA("Texture") or inst:IsA("SurfaceAppearance") then
 		return true
 	end
-	if CONFIG.STREAM_MESHES and inst:IsA("SpecialMesh") then
+	if inst:IsA("DataModelMesh") then
 		return true
 	end
-	if CONFIG.STREAM_LIGHTS and (inst:IsA("PointLight") or inst:IsA("SpotLight") or inst:IsA("SurfaceLight")) then
+	if inst:IsA("Light") then
+		return true
+	end
+	if inst:IsA("Attachment") or inst:IsA("Bone") then
+		return true
+	end
+	if inst:IsA("Fire") or inst:IsA("Smoke") or inst:IsA("Sparkles") or inst:IsA("ParticleEmitter") then
+		return true
+	end
+	if inst:IsA("Beam") or inst:IsA("Trail") or inst:IsA("Highlight") then
+		return true
+	end
+	if inst:IsA("SurfaceGui") or inst:IsA("BillboardGui") then
+		return true
+	end
+	if inst:IsA("GuiObject") or inst:IsA("UICorner") or inst:IsA("UIStroke") or inst:IsA("UIGradient") then
+		return true
+	end
+	if inst:IsA("UIListLayout") or inst:IsA("UIGridLayout") or inst:IsA("UIPadding") then
+		return true
+	end
+	if inst:IsA("Tool") or inst:IsA("Accessory") or inst:IsA("Shirt") or inst:IsA("Pants") or inst:IsA("BodyColors") then
+		return true
+	end
+	if inst:IsA("Humanoid") then
+		return true
+	end
+	if inst:IsA("SelectionBox") or inst:IsA("SelectionSphere") or inst:IsA("ForceField") then
+		return true
+	end
+	if inst:IsA("RopeConstraint") or inst:IsA("RodConstraint") or inst:IsA("SpringConstraint") then
 		return true
 	end
 	return false
 end
 
+local function round2(n)
+	return math.floor(n * 100 + 0.5) / 100
+end
+
+local function round3(n)
+	return math.floor(n * 1000 + 0.5) / 1000
+end
+
+local function round5(n)
+	return math.floor(n * 100000 + 0.5) / 100000
+end
+
 local function serializeCFrame(cf)
-	local c = { cf:GetComponents() }
-	for i = 1, 12 do
-		c[i] = math.floor(c[i] * 1000 + 0.5) / 1000
-	end
-	return c
+	local x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22 = cf:GetComponents()
+	return {
+		round3(x), round3(y), round3(z),
+		round5(r00), round5(r01), round5(r02),
+		round5(r10), round5(r11), round5(r12),
+		round5(r20), round5(r21), round5(r22),
+	}
 end
 
 local function serializeColor(color)
@@ -100,81 +185,383 @@ local function serializeColor(color)
 end
 
 local function serializeVector3(v)
-	return {
-		math.floor(v.X * 1000 + 0.5) / 1000,
-		math.floor(v.Y * 1000 + 0.5) / 1000,
-		math.floor(v.Z * 1000 + 0.5) / 1000,
-	}
+	return { round3(v.X), round3(v.Y), round3(v.Z) }
+end
+
+local function serializeUDim2(u)
+	return { round3(u.X.Scale), u.X.Offset, round3(u.Y.Scale), u.Y.Offset }
+end
+
+local function serializeUDim(u)
+	return { round3(u.Scale), u.Offset }
+end
+
+local function serializeColorSequence(seq)
+	if not seq then return nil end
+	local kps = seq.Keypoints
+	if not kps or #kps == 0 then return nil end
+	local out = {}
+	for i = 1, math.min(#kps, 6) do
+		local kp = kps[i]
+		local c = kp.Value
+		out[i] = {
+			round3(kp.Time),
+			math.floor(c.R * 255 + 0.5),
+			math.floor(c.G * 255 + 0.5),
+			math.floor(c.B * 255 + 0.5),
+		}
+	end
+	return out
+end
+
+local function serializeNumberSequence(seq)
+	if not seq then return nil end
+	local kps = seq.Keypoints
+	if not kps or #kps == 0 then return nil end
+	local out = {}
+	for i = 1, math.min(#kps, 6) do
+		local kp = kps[i]
+		out[i] = { round3(kp.Time), round3(kp.Value), round3(kp.Envelope) }
+	end
+	return out
+end
+
+local function safeGet(inst, prop)
+	local ok, val = pcall(function()
+		return inst[prop]
+	end)
+	if ok then
+		return val
+	end
+	return nil
+end
+
+local function trackDynamicPart(inst)
+	if not CONFIG.STREAM_LIVE_CHANGES then
+		return
+	end
+	if inst:IsA("BasePart") and not inst:IsA("Terrain") then
+		if not inst.Anchored then
+			trackedParts[inst] = {
+				lastCF = inst.CFrame,
+				lastTrans = inst.Transparency,
+				lastColor = inst.Color,
+			}
+		end
+	end
 end
 
 local function serializeInstance(inst)
 	if not isStreamableClass(inst) then
 		return nil
 	end
-	if inst == Workspace or inst == Workspace.Camera or inst == Workspace.Terrain then
+	if inst == Workspace or inst == Workspace.CurrentCamera or inst == Workspace.Terrain then
 		return nil
 	end
-	if isCharacterDescendant(inst) then
+	if isSkippedCharacter(inst) then
 		return nil
 	end
 
 	local parent = inst.Parent
 	local parentId = nil
-	if parent and parent ~= Workspace then
+	while parent and parent ~= Workspace do
 		if isStreamableClass(parent) then
 			parentId = getOrCreateId(parent)
+			break
 		end
+		parent = parent.Parent
 	end
 
 	local data = {
 		id = getOrCreateId(inst),
-		parentId = parentId,
-		name = inst.Name,
-		className = inst.ClassName,
+		n = inst.Name,
+		c = inst.ClassName,
 	}
+	if parentId then
+		data.p = parentId
+	end
 
 	if inst:IsA("BasePart") then
-		data.size = serializeVector3(inst.Size)
-		data.cframe = serializeCFrame(inst.CFrame)
-		data.color = serializeColor(inst.Color)
-		data.material = inst.Material.Name
-		data.transparency = math.floor(inst.Transparency * 1000 + 0.5) / 1000
-		data.reflectance = math.floor(inst.Reflectance * 1000 + 0.5) / 1000
-		data.anchored = inst.Anchored
-		data.canCollide = inst.CanCollide
-		data.castShadow = inst.CastShadow
+		data.sz = serializeVector3(inst.Size)
+		data.cf = serializeCFrame(inst.CFrame)
+		data.co = serializeColor(inst.Color)
+		local matName = inst.Material.Name
+		if matName ~= "Plastic" then
+			data.m = matName
+		end
+		local mv = safeGet(inst, "MaterialVariant")
+		if type(mv) == "string" and mv ~= "" then
+			data.mv = mv
+		end
+		if inst.Transparency ~= 0 then
+			data.tr = round3(inst.Transparency)
+		end
+		if inst.Reflectance ~= 0 then
+			data.rf = round3(inst.Reflectance)
+		end
+		if not inst.Anchored then
+			data.an = false
+		end
+		if not inst.CanCollide then
+			data.cc = false
+		end
+		if not inst.CastShadow then
+			data.cs = false
+		end
+
+		-- Only send non-Smooth surfaces to slash payload size.
+		local ts = inst.TopSurface.Name
+		local bs = inst.BottomSurface.Name
+		local ls = inst.LeftSurface.Name
+		local rs = inst.RightSurface.Name
+		local fs = inst.FrontSurface.Name
+		local ks = inst.BackSurface.Name
+		if ts ~= "Smooth" then data.sT = ts end
+		if bs ~= "Smooth" then data.sB = bs end
+		if ls ~= "Smooth" then data.sL = ls end
+		if rs ~= "Smooth" then data.sR = rs end
+		if fs ~= "Smooth" then data.sF = fs end
+		if ks ~= "Smooth" then data.sK = ks end
 
 		if inst:IsA("Part") then
-			data.shape = inst.Shape.Name
+			local sh = inst.Shape.Name
+			if sh ~= "Block" then
+				data.sh = sh
+			end
 		elseif inst:IsA("MeshPart") then
-			data.meshId = inst.MeshId
-			data.textureId = inst.TextureID
+			local mid = safeGet(inst, "MeshId")
+			if mid and mid ~= "" then data.mi = mid end
+			local tid = safeGet(inst, "TextureID")
+			if tid and tid ~= "" then data.ti = tid end
+			local ds = safeGet(inst, "DoubleSided")
+			if ds == true then data.ds = true end
+		elseif inst:IsA("UnionOperation") then
+			local upc = safeGet(inst, "UsePartColor")
+			if upc ~= nil then data.upc = upc end
+		elseif inst:IsA("SpawnLocation") then
+			data.en = inst.Enabled
+			data.nt = inst.Neutral
 		end
+
+		trackDynamicPart(inst)
 	elseif inst:IsA("Decal") or inst:IsA("Texture") then
-		data.texture = inst.Texture
-		data.face = inst.Face.Name
-		data.transparency = math.floor(inst.Transparency * 1000 + 0.5) / 1000
-		data.color = serializeColor(inst.Color3)
+		data.tx = inst.Texture
+		if inst.Face.Name ~= "Front" then
+			data.fa = inst.Face.Name
+		end
+		if inst.Transparency ~= 0 then
+			data.tr = round3(inst.Transparency)
+		end
+		data.co = serializeColor(inst.Color3)
+		local z = safeGet(inst, "ZIndex")
+		if z and z ~= 1 then data.z = z end
 		if inst:IsA("Texture") then
-			data.studsPerTileU = inst.StudsPerTileU
-			data.studsPerTileV = inst.StudsPerTileV
+			data.tu = round2(inst.StudsPerTileU)
+			data.tv = round2(inst.StudsPerTileV)
+			local ou = safeGet(inst, "OffsetStudsU")
+			local ov = safeGet(inst, "OffsetStudsV")
+			if ou and ou ~= 0 then data.ou = round2(ou) end
+			if ov and ov ~= 0 then data.ov = round2(ov) end
 		end
-	elseif inst:IsA("SpecialMesh") then
-		data.meshType = inst.MeshType.Name
-		data.meshId = inst.MeshId
-		data.textureId = inst.TextureId
-		data.scale = serializeVector3(inst.Scale)
-		data.offset = serializeVector3(inst.Offset)
-	elseif inst:IsA("PointLight") or inst:IsA("SpotLight") or inst:IsA("SurfaceLight") then
-		data.color = serializeColor(inst.Color)
-		data.brightness = inst.Brightness
-		data.range = inst.Range
-		data.enabled = inst.Enabled
-		data.shadows = inst.Shadows
+	elseif inst:IsA("SurfaceAppearance") then
+		local cm = safeGet(inst, "ColorMap")
+		local mm = safeGet(inst, "MetalnessMap")
+		local nm = safeGet(inst, "NormalMap")
+		local rm = safeGet(inst, "RoughnessMap")
+		local am = safeGet(inst, "AlphaMode")
+		if cm and cm ~= "" then data.cm = cm end
+		if mm and mm ~= "" then data.mm = mm end
+		if nm and nm ~= "" then data.nm = nm end
+		if rm and rm ~= "" then data.rm = rm end
+		if am then data.am = am.Name end
+	elseif inst:IsA("DataModelMesh") then
+		data.sc = serializeVector3(inst.Scale)
+		if inst.Offset ~= Vector3.zero then
+			data.of = serializeVector3(inst.Offset)
+		end
+		if inst.VertexColor ~= Vector3.new(1, 1, 1) then
+			data.vc = serializeVector3(inst.VertexColor)
+		end
+		if inst:IsA("SpecialMesh") then
+			data.mt = inst.MeshType.Name
+			if inst.MeshId ~= "" then data.mi = inst.MeshId end
+			if inst.TextureId ~= "" then data.ti = inst.TextureId end
+		end
+	elseif inst:IsA("Attachment") then
+		data.cf = serializeCFrame(inst.CFrame)
+	elseif inst:IsA("Light") then
+		data.co = serializeColor(inst.Color)
+		data.br = round2(inst.Brightness)
+		data.rg = round2(inst.Range)
+		if not inst.Enabled then data.en = false end
+		if inst.Shadows then data.sd = true end
 		if inst:IsA("SpotLight") or inst:IsA("SurfaceLight") then
-			data.angle = inst.Angle
-			data.face = inst.Face.Name
+			data.ag = round2(inst.Angle)
+			data.fa = inst.Face.Name
 		end
+	elseif inst:IsA("Fire") then
+		data.en = inst.Enabled
+		data.co = serializeColor(inst.Color)
+		data.co2 = serializeColor(inst.SecondaryColor)
+		data.ht = round2(inst.Heat)
+		data.sz = round2(inst.Size)
+	elseif inst:IsA("Smoke") then
+		data.en = inst.Enabled
+		data.co = serializeColor(inst.Color)
+		data.op = round2(inst.Opacity)
+		data.rv = round2(inst.RiseVelocity)
+		data.sz = round2(inst.Size)
+	elseif inst:IsA("Sparkles") then
+		data.en = inst.Enabled
+		data.co = serializeColor(inst.SparkleColor)
+	elseif inst:IsA("ParticleEmitter") then
+		data.en = inst.Enabled
+		data.tx = inst.Texture
+		data.rt = round2(inst.Rate)
+		data.csq = serializeColorSequence(inst.Color)
+		data.tsq = serializeNumberSequence(inst.Transparency)
+		data.ssq = serializeNumberSequence(inst.Size)
+		data.le = round2(inst.LightEmission)
+		data.li = round2(inst.LightInfluence)
+		data.br = safeGet(inst, "Brightness")
+		data.sp = { round2(inst.Speed.Min), round2(inst.Speed.Max) }
+		data.lt = { round2(inst.Lifetime.Min), round2(inst.Lifetime.Max) }
+	elseif inst:IsA("Beam") then
+		data.en = inst.Enabled
+		if inst.Attachment0 then data.a0 = getOrCreateId(inst.Attachment0) end
+		if inst.Attachment1 then data.a1 = getOrCreateId(inst.Attachment1) end
+		data.tx = inst.Texture
+		data.csq = serializeColorSequence(inst.Color)
+		data.tsq = serializeNumberSequence(inst.Transparency)
+		data.w0 = round2(inst.Width0)
+		data.w1 = round2(inst.Width1)
+		data.le = round2(inst.LightEmission)
+		data.li = round2(inst.LightInfluence)
+		data.cv0 = round2(inst.CurveSize0)
+		data.cv1 = round2(inst.CurveSize1)
+		data.fs = inst.FaceCamera
+		data.sg = inst.Segments
+	elseif inst:IsA("Trail") then
+		data.en = inst.Enabled
+		if inst.Attachment0 then data.a0 = getOrCreateId(inst.Attachment0) end
+		if inst.Attachment1 then data.a1 = getOrCreateId(inst.Attachment1) end
+		data.tx = inst.Texture
+		data.csq = serializeColorSequence(inst.Color)
+		data.tsq = serializeNumberSequence(inst.Transparency)
+		data.wsq = serializeNumberSequence(inst.WidthScale)
+		data.lt = round2(inst.Lifetime)
+		data.le = round2(inst.LightEmission)
+		data.li = round2(inst.LightInfluence)
+	elseif inst:IsA("Highlight") then
+		data.en = inst.Enabled
+		data.co = serializeColor(inst.FillColor)
+		data.tr = round3(inst.FillTransparency)
+		data.co2 = serializeColor(inst.OutlineColor)
+		data.tr2 = round3(inst.OutlineTransparency)
+		data.dm = inst.DepthMode.Name
+	elseif inst:IsA("SurfaceGui") then
+		data.en = inst.Enabled
+		data.fa = inst.Face.Name
+		data.ab = inst.AlwaysOnTop
+		data.ld = round2(inst.LightInfluence)
+		data.br = round2(inst.Brightness)
+		data.szm = inst.SizingMode.Name
+		data.cv = { round2(inst.CanvasSize.X), round2(inst.CanvasSize.Y) }
+		data.pp = round2(inst.PixelsPerStud)
+	elseif inst:IsA("BillboardGui") then
+		data.en = inst.Enabled
+		data.ab = inst.AlwaysOnTop
+		data.ld = round2(inst.LightInfluence)
+		data.br = round2(inst.Brightness)
+		data.sz = serializeUDim2(inst.Size)
+		data.so = serializeVector3(inst.StudsOffset)
+		data.md = round2(inst.MaxDistance)
+	elseif inst:IsA("GuiObject") then
+		data.vi = inst.Visible
+		data.sz = serializeUDim2(inst.Size)
+		data.ps = serializeUDim2(inst.Position)
+		data.ap = { round2(inst.AnchorPoint.X), round2(inst.AnchorPoint.Y) }
+		data.bg = serializeColor(inst.BackgroundColor3)
+		data.bt = round3(inst.BackgroundTransparency)
+		data.bp = inst.BorderSizePixel
+		data.zi = inst.ZIndex
+		data.ro = round2(inst.Rotation)
+		data.cd = inst.ClipsDescendants
+		if inst:IsA("TextLabel") or inst:IsA("TextButton") then
+			data.txt = inst.Text
+			data.tc = serializeColor(inst.TextColor3)
+			data.tt = round3(inst.TextTransparency)
+			data.tcs = round2(inst.TextSize)
+			data.ts = inst.TextScaled
+			data.tw = inst.TextWrapped
+			data.fn = inst.Font.Name
+			data.xa = inst.TextXAlignment.Name
+			data.ya = inst.TextYAlignment.Name
+			data.st = round3(inst.TextStrokeTransparency)
+			data.sc = serializeColor(inst.TextStrokeColor3)
+		elseif inst:IsA("ImageLabel") or inst:IsA("ImageButton") then
+			data.im = inst.Image
+			data.ic = serializeColor(inst.ImageColor3)
+			data.it = round3(inst.ImageTransparency)
+			data.sm = inst.ScaleType.Name
+		end
+	elseif inst:IsA("UICorner") then
+		data.cr = serializeUDim(inst.CornerRadius)
+	elseif inst:IsA("UIStroke") then
+		data.co = serializeColor(inst.Color)
+		data.th = round2(inst.Thickness)
+		data.tr = round3(inst.Transparency)
+	elseif inst:IsA("UIGradient") then
+		data.en = inst.Enabled
+		data.csq = serializeColorSequence(inst.Color)
+		data.tsq = serializeNumberSequence(inst.Transparency)
+		data.ro = round2(inst.Rotation)
+	elseif inst:IsA("UIListLayout") then
+		data.fd = inst.FillDirection.Name
+		data.ha = inst.HorizontalAlignment.Name
+		data.va = inst.VerticalAlignment.Name
+		data.pd = serializeUDim(inst.Padding)
+	elseif inst:IsA("UIGridLayout") then
+		data.csz = serializeUDim2(inst.CellSize)
+		data.cpd = serializeUDim2(inst.CellPadding)
+	elseif inst:IsA("UIPadding") then
+		data.pT = serializeUDim(inst.PaddingTop)
+		data.pB = serializeUDim(inst.PaddingBottom)
+		data.pL = serializeUDim(inst.PaddingLeft)
+		data.pR = serializeUDim(inst.PaddingRight)
+	elseif inst:IsA("Shirt") then
+		data.tx = inst.ShirtTemplate
+	elseif inst:IsA("Pants") then
+		data.tx = inst.PantsTemplate
+	elseif inst:IsA("BodyColors") then
+		data.bc = {
+			h = serializeColor(inst.HeadColor3),
+			t = serializeColor(inst.TorsoColor3),
+			la = serializeColor(inst.LeftArmColor3),
+			ra = serializeColor(inst.RightArmColor3),
+			ll = serializeColor(inst.LeftLegColor3),
+			rl = serializeColor(inst.RightLegColor3),
+		}
+	elseif inst:IsA("Humanoid") then
+		data.dn = inst.DisplayName
+		data.rt = inst.RigType.Name
+	elseif inst:IsA("SelectionBox") then
+		data.co = serializeColor(inst.Color3)
+		data.tr = round3(inst.Transparency)
+		data.lt = round2(inst.LineThickness)
+		data.sc = serializeColor(inst.SurfaceColor3)
+		data.st = round3(inst.SurfaceTransparency)
+		if inst.Adornee then data.ad = getOrCreateId(inst.Adornee) end
+	elseif inst:IsA("SelectionSphere") then
+		data.co = serializeColor(inst.Color3)
+		data.tr = round3(inst.Transparency)
+		if inst.Adornee then data.ad = getOrCreateId(inst.Adornee) end
+	elseif inst:IsA("RopeConstraint") or inst:IsA("RodConstraint") or inst:IsA("SpringConstraint") then
+		data.vi = inst.Visible
+		data.co = inst.Color.Name
+		if inst.Attachment0 then data.a0 = getOrCreateId(inst.Attachment0) end
+		if inst.Attachment1 then data.a1 = getOrCreateId(inst.Attachment1) end
+		data.th = round2(safeGet(inst, "Thickness") or 0.1)
 	end
 
 	return data
@@ -186,28 +573,134 @@ local function serializeLighting()
 		brightness = Lighting.Brightness,
 		ambient = serializeColor(Lighting.Ambient),
 		outdoorAmbient = serializeColor(Lighting.OutdoorAmbient),
+		colorShiftTop = serializeColor(Lighting.ColorShift_Top),
+		colorShiftBottom = serializeColor(Lighting.ColorShift_Bottom),
 		fogColor = serializeColor(Lighting.FogColor),
 		fogStart = Lighting.FogStart,
 		fogEnd = Lighting.FogEnd,
 		exposureCompensation = Lighting.ExposureCompensation,
+		environmentDiffuseScale = safeGet(Lighting, "EnvironmentDiffuseScale"),
+		environmentSpecularScale = safeGet(Lighting, "EnvironmentSpecularScale"),
+		globalShadows = Lighting.GlobalShadows,
+		geographicLatitude = Lighting.GeographicLatitude,
 	}
 end
 
---[[
-	Unified WebSocket wrapper supporting:
-	  1. Executor WebSocket API (WebSocket.connect / syn.websocket / fluxus.websocket)
-	  2. Roblox HttpService:CreateWebStreamClient(Enum.WebStreamClientType.WebSocket, ...)
-]]
+local function serializeLightingChildren()
+	local items = {}
+	for _, child in ipairs(Lighting:GetChildren()) do
+		local c = child.ClassName
+		if c == "Sky" then
+			table.insert(items, {
+				className = "Sky",
+				name = child.Name,
+				skyboxBk = child.SkyboxBk,
+				skyboxDn = child.SkyboxDn,
+				skyboxFt = child.SkyboxFt,
+				skyboxLf = child.SkyboxLf,
+				skyboxRt = child.SkyboxRt,
+				skyboxUp = child.SkyboxUp,
+				starCount = child.StarCount,
+				sunTextureId = child.SunTextureId,
+				moonTextureId = child.MoonTextureId,
+				celestialBodiesShown = child.CelestialBodiesShown,
+				sunAngularSize = child.SunAngularSize,
+				moonAngularSize = child.MoonAngularSize,
+			})
+		elseif c == "Atmosphere" then
+			table.insert(items, {
+				className = "Atmosphere",
+				name = child.Name,
+				density = child.Density,
+				offset = child.Offset,
+				color = serializeColor(child.Color),
+				decay = serializeColor(child.Decay),
+				glare = child.Glare,
+				haze = child.Haze,
+			})
+		elseif c == "ColorCorrectionEffect" then
+			table.insert(items, {
+				className = "ColorCorrectionEffect",
+				name = child.Name,
+				enabled = child.Enabled,
+				brightness = child.Brightness,
+				contrast = child.Contrast,
+				saturation = child.Saturation,
+				tintColor = serializeColor(child.TintColor),
+			})
+		elseif c == "BloomEffect" then
+			table.insert(items, {
+				className = "BloomEffect",
+				name = child.Name,
+				enabled = child.Enabled,
+				intensity = child.Intensity,
+				size = child.Size,
+				threshold = child.Threshold,
+			})
+		elseif c == "SunRaysEffect" then
+			table.insert(items, {
+				className = "SunRaysEffect",
+				name = child.Name,
+				enabled = child.Enabled,
+				intensity = child.Intensity,
+				spread = child.Spread,
+			})
+		elseif c == "BlurEffect" then
+			table.insert(items, {
+				className = "BlurEffect",
+				name = child.Name,
+				enabled = child.Enabled,
+				size = child.Size,
+			})
+		elseif c == "DepthOfFieldEffect" then
+			table.insert(items, {
+				className = "DepthOfFieldEffect",
+				name = child.Name,
+				enabled = child.Enabled,
+				farIntensity = child.FarIntensity,
+				focusDistance = child.FocusDistance,
+				inFocusRadius = child.InFocusRadius,
+				nearIntensity = child.NearIntensity,
+			})
+		end
+	end
+	return items
+end
+
+local function serializeTerrainProps()
+	local t = Workspace.Terrain
+	if not t then return nil end
+	local props = {
+		waterColor = serializeColor(t.WaterColor),
+		waterReflectance = round3(t.WaterReflectance),
+		waterTransparency = round3(t.WaterTransparency),
+		waterWaveSize = round3(t.WaterWaveSize),
+		waterWaveSpeed = round3(t.WaterWaveSpeed),
+		decoration = safeGet(t, "Decoration"),
+	}
+	return props
+end
+
+local function serializeClouds()
+	local t = Workspace.Terrain
+	if not t then return nil end
+	local clouds = t:FindFirstChildOfClass("Clouds")
+	if not clouds then return nil end
+	return {
+		cover = round3(clouds.Cover),
+		density = round3(clouds.Density),
+		color = serializeColor(clouds.Color),
+		enabled = clouds.Enabled,
+	}
+end
+
 local function connectWebSocket(url, onMessage, onClose)
-	-- Try executor native WebSocket APIs first
-	local wsConnect = (WebSocket and WebSocket.connect)
-		or (syn and syn.websocket and syn.websocket.connect)
-		or (fluxus and fluxus.websocket and fluxus.websocket.connect)
+	local wsConnect = WebSocket and WebSocket.connect
 
 	if wsConnect then
 		local ok, ws = pcall(wsConnect, url)
 		if ok and ws then
-			local wrapper = { kind = "executor_ws", raw = ws }
+			local wrapper = { kind = "ws", raw = ws }
 			if ws.OnMessage then
 				table.insert(connections, ws.OnMessage:Connect(function(msg)
 					onMessage(msg)
@@ -230,11 +723,10 @@ local function connectWebSocket(url, onMessage, onClose)
 			end
 			return wrapper
 		else
-			warn("[RoVolution Executor] WebSocket.connect failed:", tostring(ws))
+			warn("[RoVolution Client] WebSocket.connect failed:", tostring(ws))
 		end
 	end
 
-	-- Fallback: HttpService:CreateWebStreamClient (works in Roblox Studio)
 	local ok, stream = pcall(function()
 		return HttpService:CreateWebStreamClient(Enum.WebStreamClientType.WebSocket, {
 			Url = url,
@@ -249,7 +741,7 @@ local function connectWebSocket(url, onMessage, onClose)
 			onClose()
 		end))
 		table.insert(connections, stream.Error:Connect(function(status, err)
-			warn("[RoVolution Executor] WebStream error:", status, err)
+			warn("[RoVolution Client] WebStream error:", status, err)
 		end))
 		function wrapper:Send(text)
 			pcall(function()
@@ -263,10 +755,18 @@ local function connectWebSocket(url, onMessage, onClose)
 		end
 		return wrapper
 	else
-		warn("[RoVolution Executor] CreateWebStreamClient failed:", tostring(stream))
+		warn("[RoVolution Client] CreateWebStreamClient failed:", tostring(stream))
 	end
 
 	return nil
+end
+
+local function sendRaw(text)
+	if not activeSocket then
+		return false
+	end
+	activeSocket:Send(text)
+	return true
 end
 
 local function sendJson(tbl)
@@ -281,71 +781,269 @@ local function sendJson(tbl)
 	return true
 end
 
+local function sendChunkedItems(itemList, gen)
+	local encodedParts = {}
+	local bytes = 0
+	local count = 0
+
+	for _, item in ipairs(itemList) do
+		if not running or not activeSocket or (gen and gen ~= snapshotGen) then
+			return
+		end
+		local ok, enc = pcall(HttpService.JSONEncode, HttpService, item)
+		if ok then
+			if count > 0 and (count >= CONFIG.CHUNK_MAX_ITEMS or bytes + #enc > CONFIG.CHUNK_MAX_BYTES) then
+				sendRaw('{"type":"world_chunk","items":[' .. table.concat(encodedParts, ",") .. "]}")
+				table.clear(encodedParts)
+				bytes = 0
+				count = 0
+			end
+			count += 1
+			encodedParts[count] = enc
+			bytes += #enc + 1
+		end
+	end
+
+	if count > 0 and running and activeSocket and (not gen or gen == snapshotGen) then
+		sendRaw('{"type":"world_chunk","items":[' .. table.concat(encodedParts, ",") .. "]}")
+	end
+end
+
+local function getFocusPosition()
+	local char = LocalPlayer and LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if hrp then
+		return hrp.Position
+	end
+	local cam = Workspace.CurrentCamera
+	return cam and cam.CFrame.Position or Vector3.zero
+end
+
+-- RLE-encodes a single Terrain chunk region (strictly aligned to 4-stud voxels)
+local function streamTerrainChunk(cx, cz, gen)
+	if not CONFIG.STREAM_TERRAIN then return end
+	local terrain = Workspace.Terrain
+	if not terrain then return end
+
+	local key = string.format("%d,%d", cx, cz)
+	if sentTerrainKeys[key] then return end
+	sentTerrainKeys[key] = true
+
+	local chunkStuds = CONFIG.TERRAIN_CHUNK_VOXELS * 4
+	local minX = cx * chunkStuds
+	local minZ = cz * chunkStuds
+	local minY = CONFIG.TERRAIN_MIN_Y
+	local maxY = CONFIG.TERRAIN_MAX_Y
+
+	local region = Region3.new(
+		Vector3.new(minX, minY, minZ),
+		Vector3.new(minX + chunkStuds, maxY, minZ + chunkStuds)
+	):ExpandToGrid(4)
+
+	local ok, materials, occupancies = pcall(function()
+		return terrain:ReadVoxels(region, 4)
+	end)
+	if not ok or not materials or not occupancies then
+		return
+	end
+	if not running or not activeSocket or (gen and gen ~= snapshotGen) then
+		return
+	end
+
+	local size = materials.Size
+	local sx, sy, sz = size.X, size.Y, size.Z
+
+	-- Build compact material palette + RLE stream
+	local palette = {}
+	local paletteIndex = {}
+	local runs = {}
+	local hasSolid = false
+
+	local lastM = -1
+	local lastO = -1
+	local runLen = 0
+
+	for x = 1, sx do
+		for y = 1, sy do
+			for z = 1, sz do
+				local mat = materials[x][y][z]
+				local occ = occupancies[x][y][z]
+				local mIdx = 0
+				local oByte = 0
+
+				if mat ~= Enum.Material.Air and occ > 0.004 then
+					hasSolid = true
+					local mName = mat.Name
+					mIdx = paletteIndex[mName]
+					if not mIdx then
+						mIdx = #palette + 1
+						palette[mIdx] = mName
+						paletteIndex[mName] = mIdx
+					end
+					oByte = math.floor(math.clamp(occ, 0, 1) * 255 + 0.5)
+				end
+
+				if mIdx == lastM and oByte == lastO then
+					runLen += 1
+				else
+					if runLen > 0 then
+						runs[#runs + 1] = lastM
+						runs[#runs + 1] = lastO
+						runs[#runs + 1] = runLen
+					end
+					lastM = mIdx
+					lastO = oByte
+					runLen = 1
+				end
+			end
+		end
+	end
+
+	if runLen > 0 then
+		runs[#runs + 1] = lastM
+		runs[#runs + 1] = lastO
+		runs[#runs + 1] = runLen
+	end
+
+	if not hasSolid then
+		return
+	end
+
+	sendJson({
+		type = "terrain_chunk",
+		key = key,
+		min = { region.CFrame.Position.X - region.Size.X * 0.5, region.CFrame.Position.Y - region.Size.Y * 0.5, region.CFrame.Position.Z - region.Size.Z * 0.5 },
+		size = { sx, sy, sz },
+		palette = palette,
+		runs = runs,
+	})
+end
+
+local function streamTerrainAround(pos, gen)
+	if not CONFIG.STREAM_TERRAIN then return end
+	local chunkStuds = CONFIG.TERRAIN_CHUNK_VOXELS * 4
+	local centerX = math.floor(pos.X / chunkStuds)
+	local centerZ = math.floor(pos.Z / chunkStuds)
+	local r = CONFIG.TERRAIN_RADIUS_CHUNKS
+
+	local coords = {}
+	for dx = -r, r do
+		for dz = -r, r do
+			table.insert(coords, { cx = centerX + dx, cz = centerZ + dz, d = dx * dx + dz * dz })
+		end
+	end
+	table.sort(coords, function(a, b)
+		return a.d < b.d
+	end)
+
+	for _, c in ipairs(coords) do
+		if not running or not activeSocket or (gen and gen ~= snapshotGen) then
+			return
+		end
+		streamTerrainChunk(c.cx, c.cz, gen)
+		task.wait()
+	end
+end
+
 local function streamFullSnapshot()
 	if not running or not activeSocket then
 		return
 	end
 
-	-- Reset ID cache on fresh full snapshot so IDs stay consistent
+	snapshotGen += 1
+	local myGen = snapshotGen
+
 	table.clear(instanceToId)
 	table.clear(idToInstance)
+	table.clear(trackedParts)
+	table.clear(removeQueue)
+	table.clear(sentTerrainKeys)
+	clearAddQueue()
 	nextId = 1
 
-	local items = {}
-	local count = 0
+	local focusPos = getFocusPosition()
+	local descendants = Workspace:GetDescendants()
 
-	local function visit(parent)
-		if count >= CONFIG.MAX_INSTANCES then
+	-- Pre-assign IDs and bucket by dependency order (no limit, zero dropped instances):
+	-- Bucket 1: containers (Model/Folder/Config/Tool/Accessory/Humanoid)
+	-- Bucket 2: parts (BasePart) sorted closest-first
+	-- Bucket 3: attachments/bones
+	-- Bucket 4: everything else (meshes, decals, textures, lights, effects, beams, trails, GUIs)
+	local containers = {}
+	local parts = {}
+	local attachments = {}
+	local extras = {}
+
+	local frameStart = os.clock()
+	local budgetSec = CONFIG.FRAME_BUDGET_MS / 1000
+
+	for _, inst in ipairs(descendants) do
+		if not running or not activeSocket or myGen ~= snapshotGen then
 			return
 		end
-		local ok, children = pcall(function()
-			return parent:GetChildren()
-		end)
-		if not ok or not children then
-			return
+		if isStreamableClass(inst) and inst ~= Workspace.Terrain and not isSkippedCharacter(inst) then
+			local serialized = serializeInstance(inst)
+			if serialized then
+				if inst:IsA("Model") or inst:IsA("Folder") or inst:IsA("Configuration") or inst:IsA("Tool") or inst:IsA("Accessory") then
+					containers[#containers + 1] = serialized
+				elseif inst:IsA("BasePart") then
+					parts[#parts + 1] = {
+						dist = (inst.Position - focusPos).Magnitude,
+						data = serialized,
+					}
+				elseif inst:IsA("Attachment") or inst:IsA("Bone") then
+					attachments[#attachments + 1] = serialized
+				else
+					extras[#extras + 1] = serialized
+				end
+			end
 		end
-		for _, child in ipairs(children) do
-			if count >= CONFIG.MAX_INSTANCES then
-				break
-			end
-			if not isCharacterDescendant(child) then
-				local serialized = serializeInstance(child)
-				if serialized then
-					count += 1
-					table.insert(items, serialized)
-				end
-				-- Recurse into containers/parts so nested decals/meshes/lights/parts are captured
-				if child:IsA("Model") or child:IsA("Folder") or child:IsA("BasePart") then
-					visit(child)
-				end
-			end
+
+		if (os.clock() - frameStart) >= budgetSec then
+			task.wait()
+			frameStart = os.clock()
 		end
 	end
 
-	visit(Workspace)
+	table.sort(parts, function(a, b)
+		return a.dist < b.dist
+	end)
 
-	print(string.format("[RoVolution Executor] Streaming %d instances to Studio...", #items))
-	sendJson({ type = "world_snapshot_start", total = #items })
+	local partItems = table.create(#parts)
+	for i = 1, #parts do
+		partItems[i] = parts[i].data
+	end
+
+	local totalCount = #containers + #partItems + #attachments + #extras
+	print(string.format("[RoVolution Client] Streaming ALL %d instances + Lighting/Terrain to Studio...", totalCount))
+
+	sendJson({ type = "world_snapshot_start", total = totalCount })
 	sendJson({ type = "lighting_update", lighting = serializeLighting() })
+	sendJson({ type = "lighting_children_update", items = serializeLightingChildren() })
 
-	for i = 1, #items, CONFIG.CHUNK_SIZE do
-		if not running or not activeSocket then
-			return
-		end
-		local chunk = {}
-		local last = math.min(i + CONFIG.CHUNK_SIZE - 1, #items)
-		for j = i, last do
-			table.insert(chunk, items[j])
-		end
-		sendJson({ type = "world_chunk", items = chunk })
-		if CONFIG.CHUNK_DELAY > 0 then
-			task.wait(CONFIG.CHUNK_DELAY)
-		end
+	if CONFIG.STREAM_TERRAIN then
+		local tProps = serializeTerrainProps()
+		if tProps then sendJson({ type = "terrain_props", props = tProps }) end
+		local clouds = serializeClouds()
+		if clouds then sendJson({ type = "clouds_update", clouds = clouds }) end
 	end
 
-	sendJson({ type = "world_snapshot_end", total = #items })
-	print("[RoVolution Executor] World snapshot complete.")
+	-- Stream strictly in dependency order so parents always arrive before children.
+	sendChunkedItems(containers, myGen)
+	sendChunkedItems(partItems, myGen)
+	sendChunkedItems(attachments, myGen)
+	sendChunkedItems(extras, myGen)
+
+	sendJson({ type = "world_snapshot_end", total = totalCount })
+	print(string.format("[RoVolution Client] World snapshot complete (%d instances).", totalCount))
+
+	-- Stream Terrain voxels asynchronously right after the geometry is built.
+	if CONFIG.STREAM_TERRAIN then
+		task.spawn(streamTerrainAround, focusPos, myGen)
+	end
 end
+
+local lastTerrainPos = nil
 
 local function applyPlayerMove(msg)
 	local cfArr = msg.cframe
@@ -365,25 +1063,32 @@ local function applyPlayerMove(msg)
 		if cam then
 			cam.CFrame = targetCF
 		end
-		return
-	end
-
-	local char = LocalPlayer and LocalPlayer.Character
-	if not char then
-		return
-	end
-
-	local hrp = char:FindFirstChild("HumanoidRootPart")
-	if hrp then
-		hrp.CFrame = targetCF
-		if CONFIG.ZERO_VELOCITY then
-			hrp.AssemblyLinearVelocity = Vector3.zero
-			hrp.AssemblyAngularVelocity = Vector3.zero
-		end
 	else
-		pcall(function()
-			char:PivotTo(targetCF)
-		end)
+		local char = LocalPlayer and LocalPlayer.Character
+		if char then
+			local hrp = char:FindFirstChild("HumanoidRootPart")
+			if hrp then
+				hrp.CFrame = targetCF
+				if CONFIG.ZERO_VELOCITY then
+					hrp.AssemblyLinearVelocity = Vector3.zero
+					hrp.AssemblyAngularVelocity = Vector3.zero
+				end
+			else
+				pcall(function()
+					char:PivotTo(targetCF)
+				end)
+			end
+		end
+	end
+
+	-- Stream newly-entered Terrain chunks as the player moves around.
+	if CONFIG.STREAM_TERRAIN then
+		local pos = targetCF.Position
+		if not lastTerrainPos or (pos - lastTerrainPos).Magnitude > 64 then
+			lastTerrainPos = pos
+			local myGen = snapshotGen
+			task.spawn(streamTerrainAround, pos, myGen)
+		end
 	end
 end
 
@@ -401,9 +1106,7 @@ local function handleServerMessage(raw)
 	elseif msg.type == "request_snapshot" then
 		task.spawn(streamFullSnapshot)
 	elseif msg.type == "welcome" then
-		print(string.format("[RoVolution Executor] Connected (id=%s, studios=%s)", tostring(msg.id), tostring(msg.studios)))
-	elseif msg.type == "server_status" then
-		-- Optional: log status changes
+		print(string.format("[RoVolution Client] Connected (id=%s, studios=%s)", tostring(msg.id), tostring(msg.studios)))
 	end
 end
 
@@ -416,36 +1119,127 @@ local function clearConnections()
 	table.clear(connections)
 end
 
-local function hookWorkspaceChanges()
+local function hookLiveStreaming()
 	table.insert(connections, Workspace.DescendantAdded:Connect(function(inst)
 		if not running or not activeSocket then
 			return
 		end
-		if not isStreamableClass(inst) or isCharacterDescendant(inst) then
+		if not isStreamableClass(inst) or isSkippedCharacter(inst) then
 			return
 		end
-		task.defer(function()
-			if not inst.Parent or not running or not activeSocket then
-				return
-			end
-			local serialized = serializeInstance(inst)
-			if serialized then
-				sendJson({ type = "instance_added", item = serialized })
-			end
-		end)
+		queueAdd(inst)
 	end))
 
 	table.insert(connections, Workspace.DescendantRemoving:Connect(function(inst)
 		if not running or not activeSocket then
 			return
 		end
+		trackedParts[inst] = nil
 		local id = instanceToId[inst]
 		if id then
 			instanceToId[inst] = nil
 			idToInstance[id] = nil
-			sendJson({ type = "instance_removed", id = id })
+			table.insert(removeQueue, id)
 		end
 	end))
+
+	local lightingDirty = false
+	table.insert(connections, Lighting.Changed:Connect(function()
+		lightingDirty = true
+	end))
+	table.insert(connections, Lighting.ChildAdded:Connect(function()
+		lightingDirty = true
+	end))
+	table.insert(connections, Lighting.ChildRemoved:Connect(function()
+		lightingDirty = true
+	end))
+
+	-- Live add/remove flusher (drains the entire queue in chunks — no 60-item bottleneck!)
+	task.spawn(function()
+		while running and activeSocket do
+			task.wait(CONFIG.LIVE_FLUSH_INTERVAL)
+			if not activeSocket then break end
+
+			if lightingDirty then
+				lightingDirty = false
+				sendJson({ type = "lighting_update", lighting = serializeLighting() })
+				sendJson({ type = "lighting_children_update", items = serializeLightingChildren() })
+			end
+
+			if addHead <= addTail then
+				local batch = {}
+				while true do
+					local inst = popAdd()
+					if not inst then break end
+					if inst.Parent and not isSkippedCharacter(inst) then
+						local serialized = serializeInstance(inst)
+						if serialized then
+							batch[#batch + 1] = serialized
+						end
+					end
+				end
+				if #batch > 0 then
+					sendChunkedItems(batch, snapshotGen)
+				end
+			end
+
+			if #removeQueue > 0 then
+				local ids = removeQueue
+				removeQueue = {}
+				sendJson({ type = "instance_removed", ids = ids })
+			end
+		end
+	end)
+
+	-- Dynamic unanchored part updates (no 80-part cap!)
+	if CONFIG.STREAM_LIVE_CHANGES then
+		task.spawn(function()
+			while running and activeSocket do
+				task.wait(CONFIG.PART_SYNC_INTERVAL)
+				if not activeSocket then break end
+
+				local patches = {}
+				for inst, state in pairs(trackedParts) do
+					if not inst.Parent then
+						trackedParts[inst] = nil
+					else
+						local id = instanceToId[inst]
+						if id then
+							local cf = inst.CFrame
+							local tr = inst.Transparency
+							local col = inst.Color
+							local moved = (cf.Position - state.lastCF.Position).Magnitude > 0.15
+								or (cf.LookVector - state.lastCF.LookVector).Magnitude > 0.02
+							local transChanged = math.abs(tr - state.lastTrans) > 0.015
+							local colChanged = col ~= state.lastColor
+
+							if moved or transChanged or colChanged then
+								state.lastCF = cf
+								state.lastTrans = tr
+								state.lastColor = col
+								local patch = { id = id }
+								if moved then patch.cframe = serializeCFrame(cf) end
+								if transChanged then patch.transparency = round3(tr) end
+								if colChanged then patch.color = serializeColor(col) end
+								patches[#patches + 1] = patch
+							end
+						end
+					end
+				end
+
+				if #patches > 0 then
+					for i = 1, #patches, 250 do
+						local last = math.min(i + 249, #patches)
+						local sub = table.create(last - i + 1)
+						for j = i, last do
+							sub[#sub + 1] = patches[j]
+						end
+						sendJson({ type = "update_batch", items = sub })
+					end
+				end
+			end
+		end)
+	end
 end
 
 local function stop()
@@ -455,7 +1249,7 @@ local function stop()
 		activeSocket:Close()
 		activeSocket = nil
 	end
-	print("[RoVolution Executor] Stopped.")
+	print("[RoVolution Client] Stopped.")
 end
 
 _G.RoVolutionStop = stop
@@ -463,7 +1257,7 @@ _G.RoVolutionStop = stop
 task.spawn(function()
 	while running do
 		local closedEvent = false
-		print("[RoVolution Executor] Connecting to " .. CONFIG.WS_URL .. " ...")
+		print("[RoVolution Client] Connecting to " .. CONFIG.WS_URL .. " ...")
 		local ws = connectWebSocket(
 			CONFIG.WS_URL,
 			handleServerMessage,
@@ -474,8 +1268,8 @@ task.spawn(function()
 
 		if ws then
 			activeSocket = ws
-			print("[RoVolution Executor] Connected using " .. ws.kind)
-			hookWorkspaceChanges()
+			print("[RoVolution Client] Connected using " .. ws.kind)
+			hookLiveStreaming()
 			task.spawn(streamFullSnapshot)
 
 			while running and not closedEvent do
@@ -485,10 +1279,10 @@ task.spawn(function()
 			clearConnections()
 			activeSocket = nil
 			if running then
-				warn("[RoVolution Executor] Disconnected. Reconnecting in " .. CONFIG.RECONNECT_DELAY .. "s...")
+				warn("[RoVolution Client] Disconnected. Reconnecting in " .. CONFIG.RECONNECT_DELAY .. "s...")
 			end
 		else
-			warn("[RoVolution Executor] Could not connect (is node server.js running on port 3000?). Retrying in " .. CONFIG.RECONNECT_DELAY .. "s...")
+			warn("[RoVolution Client] Could not connect (is node server2.js running on port 3000?). Retrying in " .. CONFIG.RECONNECT_DELAY .. "s...")
 		end
 
 		if running then
