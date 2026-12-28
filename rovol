@@ -286,6 +286,53 @@ local function serializeNumberSequence(seq)
 	return out
 end
 
+local function sanitizeString(s)
+	if type(s) ~= "string" then
+		return ""
+	end
+	local out = {}
+	local i = 1
+	local len = #s
+	while i <= len do
+		local b = string.byte(s, i)
+		if b >= 0x20 and b <= 0x7E then
+			out[#out + 1] = string.char(b)
+			i += 1
+		elseif b >= 0xC2 and b <= 0xDF and i + 1 <= len then
+			local b2 = string.byte(s, i + 1)
+			if b2 >= 0x80 and b2 <= 0xBF then
+				out[#out + 1] = string.sub(s, i, i + 1)
+				i += 2
+			else
+				out[#out + 1] = "_"
+				i += 1
+			end
+		elseif b >= 0xE0 and b <= 0xEF and i + 2 <= len then
+			local b2, b3 = string.byte(s, i + 1, i + 2)
+			if b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF then
+				out[#out + 1] = string.sub(s, i, i + 2)
+				i += 3
+			else
+				out[#out + 1] = "_"
+				i += 1
+			end
+		elseif b >= 0xF0 and b <= 0xF4 and i + 3 <= len then
+			local b2, b3, b4 = string.byte(s, i + 1, i + 3)
+			if b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF and b4 >= 0x80 and b4 <= 0xBF then
+				out[#out + 1] = string.sub(s, i, i + 3)
+				i += 4
+			else
+				out[#out + 1] = "_"
+				i += 1
+			end
+		else
+			out[#out + 1] = "_"
+			i += 1
+		end
+	end
+	return table.concat(out)
+end
+
 local function safeGet(inst, prop)
 	local ok, val = pcall(function()
 		return inst[prop]
@@ -600,7 +647,7 @@ local function serializeInstance(inst)
 
 	local data = {
 		id = getOrCreateId(inst),
-		n = inst.Name,
+		n = sanitizeString(inst.Name),
 		c = inst.ClassName,
 	}
 	if parentId then
@@ -863,7 +910,7 @@ local function serializeInstance(inst)
 		if inst.AutomaticSize.Name ~= "None" then data.as = inst.AutomaticSize.Name end
 		if inst.SizeConstraint.Name ~= "RelativeXY" then data.scon = inst.SizeConstraint.Name end
 		if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then
-			data.txt = inst.Text
+			data.txt = sanitizeString(inst.Text)
 			data.tc = serializeColor(inst.TextColor3)
 			data.tt = round3(inst.TextTransparency)
 			data.tcs = round2(inst.TextSize)
@@ -875,7 +922,7 @@ local function serializeInstance(inst)
 			data.st = round3(inst.TextStrokeTransparency)
 			data.sc = serializeColor(inst.TextStrokeColor3)
 			if inst:IsA("TextBox") then
-				data.pt = inst.PlaceholderText
+				data.pt = sanitizeString(inst.PlaceholderText)
 				data.pc = serializeColor(inst.PlaceholderColor3)
 				data.ctf = inst.ClearTextOnFocus
 			end
@@ -1204,7 +1251,9 @@ local function sendChunkedItems(itemList, gen)
 			return
 		end
 		local ok, enc = pcall(HttpService.JSONEncode, HttpService, item)
-		if ok then
+		if not ok then
+			warn("[RoVolution Client] JSONEncode failed on", tostring(item.c), tostring(item.n), tostring(enc))
+		else
 			if count > 0 and (count >= CONFIG.CHUNK_MAX_ITEMS or bytes + #enc > CONFIG.CHUNK_MAX_BYTES) then
 				sendRaw('{"type":"world_chunk","items":[' .. table.concat(encodedParts, ",") .. "]}")
 				table.clear(encodedParts)
@@ -1834,7 +1883,7 @@ local function hookLiveStreaming()
 									p.gc = serializeColor(inst.GroupColor3)
 								end
 								if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then
-									p.text = inst.Text
+									p.text = sanitizeString(inst.Text)
 									p.tc = serializeColor(inst.TextColor3)
 									p.tt = round3(inst.TextTransparency)
 								elseif inst:IsA("ImageLabel") or inst:IsA("ImageButton") then
