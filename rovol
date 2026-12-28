@@ -1,0 +1,494 @@
+--[[
+	RoVolution Executor Client
+	--------------------------
+	Streams Workspace assets & Lighting to the RoVolution relay server on port 3000
+	over a persistent WebSocket (no GetAsync/PostAsync polling!).
+
+	Also listens for `player_move` updates from Roblox Studio and moves this client's
+	LocalPlayer character (or camera) to match.
+
+	Re-executing this script cleanly shuts down the previous session.
+]]
+
+if _G.RoVolutionStop then
+	pcall(_G.RoVolutionStop)
+end
+
+local HttpService = game:GetService("HttpService")
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local Lighting = game:GetService("Lighting")
+
+local LocalPlayer = Players.LocalPlayer
+
+local CONFIG = {
+	WS_URL = "ws://127.0.0.1:3000/?role=executor",
+	CHUNK_SIZE = 40,          -- Instances per WebSocket message during snapshot
+	CHUNK_DELAY = 0.02,       -- Yield between chunks so the executor client never freezes
+	MAX_INSTANCES = 5000,     -- Safety limit for huge games
+	SYNC_MODE = "character",  -- "character" (moves HumanoidRootPart) or "camera"
+	ZERO_VELOCITY = true,     -- Zero linear/angular velocity when teleporting from Studio
+	RECONNECT_DELAY = 3,      -- Seconds before retrying if disconnected
+	STREAM_LIGHTS = true,
+	STREAM_DECALS = true,
+	STREAM_MESHES = true,
+}
+
+local running = true
+local activeSocket = nil
+local connections = {}
+local instanceToId = {}
+local idToInstance = {}
+local nextId = 1
+
+local function getOrCreateId(inst)
+	local existing = instanceToId[inst]
+	if existing then
+		return existing
+	end
+	local id = tostring(nextId)
+	nextId += 1
+	instanceToId[inst] = id
+	idToInstance[id] = inst
+	return id
+end
+
+local function isCharacterDescendant(inst)
+	local ancestor = inst
+	while ancestor and ancestor ~= Workspace do
+		if ancestor:IsA("Model") and Players:GetPlayerFromCharacter(ancestor) then
+			return true
+		end
+		ancestor = ancestor.Parent
+	end
+	return false
+end
+
+local function isStreamableClass(inst)
+	if inst:IsA("BasePart") then
+		return not inst:IsA("Terrain")
+	end
+	if inst:IsA("Model") or inst:IsA("Folder") then
+		return true
+	end
+	if CONFIG.STREAM_DECALS and (inst:IsA("Decal") or inst:IsA("Texture")) then
+		return true
+	end
+	if CONFIG.STREAM_MESHES and inst:IsA("SpecialMesh") then
+		return true
+	end
+	if CONFIG.STREAM_LIGHTS and (inst:IsA("PointLight") or inst:IsA("SpotLight") or inst:IsA("SurfaceLight")) then
+		return true
+	end
+	return false
+end
+
+local function serializeCFrame(cf)
+	local c = { cf:GetComponents() }
+	for i = 1, 12 do
+		c[i] = math.floor(c[i] * 1000 + 0.5) / 1000
+	end
+	return c
+end
+
+local function serializeColor(color)
+	return {
+		math.floor(color.R * 255 + 0.5),
+		math.floor(color.G * 255 + 0.5),
+		math.floor(color.B * 255 + 0.5),
+	}
+end
+
+local function serializeVector3(v)
+	return {
+		math.floor(v.X * 1000 + 0.5) / 1000,
+		math.floor(v.Y * 1000 + 0.5) / 1000,
+		math.floor(v.Z * 1000 + 0.5) / 1000,
+	}
+end
+
+local function serializeInstance(inst)
+	if not isStreamableClass(inst) then
+		return nil
+	end
+	if inst == Workspace or inst == Workspace.Camera or inst == Workspace.Terrain then
+		return nil
+	end
+	if isCharacterDescendant(inst) then
+		return nil
+	end
+
+	local parent = inst.Parent
+	local parentId = nil
+	if parent and parent ~= Workspace then
+		if isStreamableClass(parent) then
+			parentId = getOrCreateId(parent)
+		end
+	end
+
+	local data = {
+		id = getOrCreateId(inst),
+		parentId = parentId,
+		name = inst.Name,
+		className = inst.ClassName,
+	}
+
+	if inst:IsA("BasePart") then
+		data.size = serializeVector3(inst.Size)
+		data.cframe = serializeCFrame(inst.CFrame)
+		data.color = serializeColor(inst.Color)
+		data.material = inst.Material.Name
+		data.transparency = math.floor(inst.Transparency * 1000 + 0.5) / 1000
+		data.reflectance = math.floor(inst.Reflectance * 1000 + 0.5) / 1000
+		data.anchored = inst.Anchored
+		data.canCollide = inst.CanCollide
+		data.castShadow = inst.CastShadow
+
+		if inst:IsA("Part") then
+			data.shape = inst.Shape.Name
+		elseif inst:IsA("MeshPart") then
+			data.meshId = inst.MeshId
+			data.textureId = inst.TextureID
+		end
+	elseif inst:IsA("Decal") or inst:IsA("Texture") then
+		data.texture = inst.Texture
+		data.face = inst.Face.Name
+		data.transparency = math.floor(inst.Transparency * 1000 + 0.5) / 1000
+		data.color = serializeColor(inst.Color3)
+		if inst:IsA("Texture") then
+			data.studsPerTileU = inst.StudsPerTileU
+			data.studsPerTileV = inst.StudsPerTileV
+		end
+	elseif inst:IsA("SpecialMesh") then
+		data.meshType = inst.MeshType.Name
+		data.meshId = inst.MeshId
+		data.textureId = inst.TextureId
+		data.scale = serializeVector3(inst.Scale)
+		data.offset = serializeVector3(inst.Offset)
+	elseif inst:IsA("PointLight") or inst:IsA("SpotLight") or inst:IsA("SurfaceLight") then
+		data.color = serializeColor(inst.Color)
+		data.brightness = inst.Brightness
+		data.range = inst.Range
+		data.enabled = inst.Enabled
+		data.shadows = inst.Shadows
+		if inst:IsA("SpotLight") or inst:IsA("SurfaceLight") then
+			data.angle = inst.Angle
+			data.face = inst.Face.Name
+		end
+	end
+
+	return data
+end
+
+local function serializeLighting()
+	return {
+		clockTime = Lighting.ClockTime,
+		brightness = Lighting.Brightness,
+		ambient = serializeColor(Lighting.Ambient),
+		outdoorAmbient = serializeColor(Lighting.OutdoorAmbient),
+		fogColor = serializeColor(Lighting.FogColor),
+		fogStart = Lighting.FogStart,
+		fogEnd = Lighting.FogEnd,
+		exposureCompensation = Lighting.ExposureCompensation,
+	}
+end
+
+--[[
+	Unified WebSocket wrapper supporting:
+	  1. Executor WebSocket API (WebSocket.connect / syn.websocket / fluxus.websocket)
+	  2. Roblox HttpService:CreateWebStreamClient(Enum.WebStreamClientType.WebSocket, ...)
+]]
+local function connectWebSocket(url, onMessage, onClose)
+	-- Try executor native WebSocket APIs first
+	local wsConnect = (WebSocket and WebSocket.connect)
+		or (syn and syn.websocket and syn.websocket.connect)
+		or (fluxus and fluxus.websocket and fluxus.websocket.connect)
+
+	if wsConnect then
+		local ok, ws = pcall(wsConnect, url)
+		if ok and ws then
+			local wrapper = { kind = "executor_ws", raw = ws }
+			if ws.OnMessage then
+				table.insert(connections, ws.OnMessage:Connect(function(msg)
+					onMessage(msg)
+				end))
+			end
+			if ws.OnClose then
+				table.insert(connections, ws.OnClose:Connect(function()
+					onClose()
+				end))
+			end
+			function wrapper:Send(text)
+				pcall(function()
+					ws:Send(text)
+				end)
+			end
+			function wrapper:Close()
+				pcall(function()
+					ws:Close()
+				end)
+			end
+			return wrapper
+		end
+	end
+
+	-- Fallback: HttpService:CreateWebStreamClient (works in Roblox Studio)
+	local ok, stream = pcall(function()
+		return HttpService:CreateWebStreamClient(Enum.WebStreamClientType.WebSocket, {
+			Url = url,
+		})
+	end)
+	if ok and stream then
+		local wrapper = { kind = "web_stream_client", raw = stream }
+		table.insert(connections, stream.MessageReceived:Connect(function(msg)
+			onMessage(msg)
+		end))
+		table.insert(connections, stream.Closed:Connect(function()
+			onClose()
+		end))
+		table.insert(connections, stream.Error:Connect(function(status, err)
+			warn("[RoVolution Executor] WebStream error:", status, err)
+		end))
+		function wrapper:Send(text)
+			pcall(function()
+				stream:Send(text)
+			end)
+		end
+		function wrapper:Close()
+			pcall(function()
+				stream:Close()
+			end)
+		end
+		return wrapper
+	end
+
+	return nil
+end
+
+local function sendJson(tbl)
+	if not activeSocket then
+		return false
+	end
+	local ok, encoded = pcall(HttpService.JSONEncode, HttpService, tbl)
+	if not ok then
+		return false
+	end
+	activeSocket:Send(encoded)
+	return true
+end
+
+local function streamFullSnapshot()
+	if not running or not activeSocket then
+		return
+	end
+
+	-- Reset ID cache on fresh full snapshot so IDs stay consistent
+	table.clear(instanceToId)
+	table.clear(idToInstance)
+	nextId = 1
+
+	local items = {}
+	local count = 0
+
+	local function visit(parent)
+		if count >= CONFIG.MAX_INSTANCES then
+			return
+		end
+		local ok, children = pcall(function()
+			return parent:GetChildren()
+		end)
+		if not ok or not children then
+			return
+		end
+		for _, child in ipairs(children) do
+			if count >= CONFIG.MAX_INSTANCES then
+				break
+			end
+			if not isCharacterDescendant(child) then
+				local serialized = serializeInstance(child)
+				if serialized then
+					count += 1
+					table.insert(items, serialized)
+				end
+				-- Recurse into containers/parts so nested decals/meshes/lights/parts are captured
+				if child:IsA("Model") or child:IsA("Folder") or child:IsA("BasePart") then
+					visit(child)
+				end
+			end
+		end
+	end
+
+	visit(Workspace)
+
+	print(string.format("[RoVolution Executor] Streaming %d instances to Studio...", #items))
+	sendJson({ type = "world_snapshot_start", total = #items })
+	sendJson({ type = "lighting_update", lighting = serializeLighting() })
+
+	for i = 1, #items, CONFIG.CHUNK_SIZE do
+		if not running or not activeSocket then
+			return
+		end
+		local chunk = {}
+		local last = math.min(i + CONFIG.CHUNK_SIZE - 1, #items)
+		for j = i, last do
+			table.insert(chunk, items[j])
+		end
+		sendJson({ type = "world_chunk", items = chunk })
+		if CONFIG.CHUNK_DELAY > 0 then
+			task.wait(CONFIG.CHUNK_DELAY)
+		end
+	end
+
+	sendJson({ type = "world_snapshot_end", total = #items })
+	print("[RoVolution Executor] World snapshot complete.")
+end
+
+local function applyPlayerMove(msg)
+	local cfArr = msg.cframe
+	if type(cfArr) ~= "table" or #cfArr < 12 then
+		return
+	end
+
+	local targetCF = CFrame.new(
+		cfArr[1], cfArr[2], cfArr[3],
+		cfArr[4], cfArr[5], cfArr[6],
+		cfArr[7], cfArr[8], cfArr[9],
+		cfArr[10], cfArr[11], cfArr[12]
+	)
+
+	if CONFIG.SYNC_MODE == "camera" then
+		local cam = Workspace.CurrentCamera
+		if cam then
+			cam.CFrame = targetCF
+		end
+		return
+	end
+
+	local char = LocalPlayer and LocalPlayer.Character
+	if not char then
+		return
+	end
+
+	local hrp = char:FindFirstChild("HumanoidRootPart")
+	if hrp then
+		hrp.CFrame = targetCF
+		if CONFIG.ZERO_VELOCITY then
+			hrp.AssemblyLinearVelocity = Vector3.zero
+			hrp.AssemblyAngularVelocity = Vector3.zero
+		end
+	else
+		pcall(function()
+			char:PivotTo(targetCF)
+		end)
+	end
+end
+
+local function handleServerMessage(raw)
+	if type(raw) ~= "string" then
+		return
+	end
+	local ok, msg = pcall(HttpService.JSONDecode, HttpService, raw)
+	if not ok or type(msg) ~= "table" then
+		return
+	end
+
+	if msg.type == "player_move" then
+		applyPlayerMove(msg)
+	elseif msg.type == "request_snapshot" then
+		task.spawn(streamFullSnapshot)
+	elseif msg.type == "welcome" then
+		print(string.format("[RoVolution Executor] Connected (id=%s, studios=%s)", tostring(msg.id), tostring(msg.studios)))
+	elseif msg.type == "server_status" then
+		-- Optional: log status changes
+	end
+end
+
+local function clearConnections()
+	for _, conn in ipairs(connections) do
+		pcall(function()
+			conn:Disconnect()
+		end)
+	end
+	table.clear(connections)
+end
+
+local function hookWorkspaceChanges()
+	table.insert(connections, Workspace.DescendantAdded:Connect(function(inst)
+		if not running or not activeSocket then
+			return
+		end
+		if not isStreamableClass(inst) or isCharacterDescendant(inst) then
+			return
+		end
+		task.defer(function()
+			if not inst.Parent or not running or not activeSocket then
+				return
+			end
+			local serialized = serializeInstance(inst)
+			if serialized then
+				sendJson({ type = "instance_added", item = serialized })
+			end
+		end)
+	end))
+
+	table.insert(connections, Workspace.DescendantRemoving:Connect(function(inst)
+		if not running or not activeSocket then
+			return
+		end
+		local id = instanceToId[inst]
+		if id then
+			instanceToId[inst] = nil
+			idToInstance[id] = nil
+			sendJson({ type = "instance_removed", id = id })
+		end
+	end))
+end
+
+local function stop()
+	running = false
+	clearConnections()
+	if activeSocket then
+		activeSocket:Close()
+		activeSocket = nil
+	end
+	print("[RoVolution Executor] Stopped.")
+end
+
+_G.RoVolutionStop = stop
+
+task.spawn(function()
+	while running do
+		local closedEvent = false
+		print("[RoVolution Executor] Connecting to " .. CONFIG.WS_URL .. " ...")
+		local ws = connectWebSocket(
+			CONFIG.WS_URL,
+			handleServerMessage,
+			function()
+				closedEvent = true
+			end
+		)
+
+		if ws then
+			activeSocket = ws
+			print("[RoVolution Executor] Connected using " .. ws.kind)
+			hookWorkspaceChanges()
+			task.spawn(streamFullSnapshot)
+
+			while running and not closedEvent do
+				task.wait(0.25)
+			end
+
+			clearConnections()
+			activeSocket = nil
+			if running then
+				warn("[RoVolution Executor] Disconnected. Reconnecting in " .. CONFIG.RECONNECT_DELAY .. "s...")
+			end
+		else
+			warn("[RoVolution Executor] Could not connect (is node server.js running on port 3000?). Retrying in " .. CONFIG.RECONNECT_DELAY .. "s...")
+		end
+
+		if running then
+			task.wait(CONFIG.RECONNECT_DELAY)
+		end
+	end
+end)
