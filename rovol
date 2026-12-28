@@ -569,22 +569,12 @@ local function analyzeUnionShape(inst)
 
 	-- 2. Check for simple corner triangle / wedge cutout (1 corner empty, 3 hit)
 	if not result and cornerHits == 3 and centerHit then
-		local rotY = nil
-		if not c0 then
-			rotY = 0
-		elseif not c1 then
-			rotY = 90
-		elseif not c3 then
-			rotY = 180
-		elseif not c2 then
-			rotY = 270
-		end
-		if rotY then
-			result = {
-				kind = "wedge",
-				rotY = rotY,
-			}
-		end
+		local su, sv
+		if not c0 then su, sv = -1, -1
+		elseif not c1 then su, sv = 1, -1
+		elseif not c2 then su, sv = -1, 1
+		else su, sv = 1, 1 end
+		result = { kind = "wedge", axis = axis, su = su, sv = sv }
 	end
 
 	-- 3. Fallback: column-height scan along thin axis with greedy horizontal merging
@@ -627,8 +617,20 @@ local function analyzeUnionShape(inst)
 			end
 		end
 
+		local isFull = solidCount == n * n
+		if isFull then
+			local tol = math.max(0.15, spanY * 0.04)
+			for _, row in ipairs(grid) do
+				for _, s in ipairs(row) do
+					if math.abs(s[1] + hy) > tol or math.abs(s[2] - hy) > tol then
+						isFull = false
+					end
+				end
+			end
+		end
+
 		-- Only emit voxel boxes if the union is NOT just a solid full bounding box
-		if solidCount > 0 and solidCount < (n * n) then
+		if solidCount > 0 and not isFull then
 			local boxes = {}
 			local eps = math.max(0.15, spanY * 0.04)
 			for iz = 1, n do
