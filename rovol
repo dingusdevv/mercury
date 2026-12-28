@@ -33,6 +33,8 @@ local CONFIG = {
 	TERRAIN_RADIUS_CHUNKS = 3,       -- Streams (2*R+1)^2 horizontal chunks around focus pos
 	TERRAIN_MIN_Y = -64,             -- Min terrain Y in studs (aligned to 4)
 	TERRAIN_MAX_Y = 256,             -- Max terrain Y in studs (aligned to 4)
+	TERRAIN_LIVE_SYNC = true,        -- Re-scan terrain chunks for rising water / live terrain edits
+	TERRAIN_LIVE_INTERVAL = 0.5,     -- Seconds between live terrain update passes
 }
 
 local running = true
@@ -57,6 +59,7 @@ local dirtyHead = 1
 local dirtyTail = 0
 local dirtySet = {}
 local sentTerrainKeys = {}
+local terrainChunkHashes = {}
 
 local function markDirty(inst)
 	if dirtySet[inst] then return end
@@ -571,13 +574,20 @@ local function analyzeUnionShape(inst)
 		end
 	end
 
-	-- 3. Fallback: column-height scan with greedy horizontal merging along X
+	-- 3. Fallback: column-height scan along thin axis with greedy horizontal merging
 	if not result then
 		local n = math.clamp(CONFIG.UNION_VOXEL_RES or 6, 4, 10)
-		local cellX = size.X / n
-		local cellZ = size.Z / n
+		local spanX, spanY, spanZ = hx * 2, hy * 2, hz * 2
+		local cellX = spanX / n
+		local cellZ = spanZ / n
 		local grid = {} -- [iz][ix] = { yMin, yMax } or false
 		local solidCount = 0
+
+		local function getThinCoord(localVec)
+			if axis == "X" then return localVec.X end
+			if axis == "Z" then return localVec.Z end
+			return localVec.Y
+		end
 
 		for iz = 1, n do
 			grid[iz] = {}
@@ -587,8 +597,8 @@ local function analyzeUnionShape(inst)
 				local hTop = castDown(lx, lz)
 				if hTop then
 					local hBot = castUp(lx, lz)
-					local topLocal = cf:PointToObjectSpace(hTop.Position).Y
-					local botLocal = hBot and cf:PointToObjectSpace(hBot.Position).Y or -hy
+					local topLocal = getThinCoord(cf:PointToObjectSpace(hTop.Position))
+					local botLocal = hBot and getThinCoord(cf:PointToObjectSpace(hBot.Position)) or -hy
 					if topLocal < botLocal then
 						topLocal, botLocal = botLocal, topLocal
 					end
@@ -607,7 +617,7 @@ local function analyzeUnionShape(inst)
 		-- Only emit voxel boxes if the union is NOT just a solid full bounding box
 		if solidCount > 0 and solidCount < (n * n) then
 			local boxes = {}
-			local eps = math.max(0.15, size.Y * 0.04)
+			local eps = math.max(0.15, spanY * 0.04)
 			for iz = 1, n do
 				local ix = 1
 				while ix <= n do
@@ -629,9 +639,11 @@ local function analyzeUnionShape(inst)
 						local sx = runCount * cellX
 						local sy = math.max(0.05, span[2] - span[1])
 						local sz = cellZ
+						local posV = toAxisLocal(bx, by, bz)
+						local sizV = toAxisLocal(sx, sy, sz)
 						boxes[#boxes + 1] = {
-							round2(bx), round2(by), round2(bz),
-							round2(sx), round2(sy), round2(sz),
+							round2(posV.X), round2(posV.Y), round2(posV.Z),
+							round2(math.abs(sizV.X)), round2(math.abs(sizV.Y)), round2(math.abs(sizV.Z)),
 						}
 						ix = runEnd + 1
 					else
@@ -1348,13 +1360,13 @@ local function getFocusPosition()
 end
 
 -- RLE-encodes a single Terrain chunk region (strictly aligned to 4-stud voxels)
-local function streamTerrainChunk(cx, cz, gen)
+local function streamTerrainChunk(cx, cz, gen, forceCheck)
 	if not CONFIG.STREAM_TERRAIN then return end
 	local terrain = Workspace.Terrain
 	if not terrain then return end
 
 	local key = string.format("%d,%d", cx, cz)
-	if sentTerrainKeys[key] then return end
+	if not forceCheck and sentTerrainKeys[key] then return end
 	sentTerrainKeys[key] = true
 
 	local chunkStuds = CONFIG.TERRAIN_CHUNK_VOXELS * 4
@@ -1433,14 +1445,41 @@ local function streamTerrainChunk(cx, cz, gen)
 		runs[#runs + 1] = runLen
 	end
 
+	local minArr = {
+		region.CFrame.Position.X - region.Size.X * 0.5,
+		region.CFrame.Position.Y - region.Size.Y * 0.5,
+		region.CFrame.Position.Z - region.Size.Z * 0.5,
+	}
+
 	if not hasSolid then
+		if terrainChunkHashes[key] and terrainChunkHashes[key] ~= "EMPTY" then
+			terrainChunkHashes[key] = "EMPTY"
+			sendJson({
+				type = "terrain_clear_chunk",
+				key = key,
+				min = minArr,
+				size = { sx, sy, sz },
+			})
+		end
 		return
 	end
+
+	local h = #runs
+	for i = 1, #palette do
+		h = (h * 31 + #palette[i] + string.byte(palette[i], 1)) % 2147483647
+	end
+	for i = 1, #runs do
+		h = (h * 31 + runs[i]) % 2147483647
+	end
+	if terrainChunkHashes[key] == h then
+		return
+	end
+	terrainChunkHashes[key] = h
 
 	sendJson({
 		type = "terrain_chunk",
 		key = key,
-		min = { region.CFrame.Position.X - region.Size.X * 0.5, region.CFrame.Position.Y - region.Size.Y * 0.5, region.CFrame.Position.Z - region.Size.Z * 0.5 },
+		min = minArr,
 		size = { sx, sy, sz },
 		palette = palette,
 		runs = runs,
@@ -1473,6 +1512,34 @@ local function streamTerrainAround(pos, gen)
 	end
 end
 
+-- Live terrain updater: detects rising water, digging, and terrain changes without resync
+task.spawn(function()
+	while true do
+		task.wait(CONFIG.TERRAIN_LIVE_INTERVAL or 0.5)
+		if running and activeSocket and CONFIG.STREAM_TERRAIN and CONFIG.TERRAIN_LIVE_SYNC then
+			local char = LocalPlayer.Character
+			local hrp = char and char:FindFirstChild("HumanoidRootPart")
+			local pos = hrp and hrp.Position or (Workspace.CurrentCamera and Workspace.CurrentCamera.CFrame.Position)
+			if pos then
+				local chunkStuds = CONFIG.TERRAIN_CHUNK_VOXELS * 4
+				local cx0 = math.floor(pos.X / chunkStuds)
+				local cz0 = math.floor(pos.Z / chunkStuds)
+				local lr = math.min(2, CONFIG.TERRAIN_RADIUS_CHUNKS or 2)
+				local myGen = snapshotGen
+				for dx = -lr, lr do
+					for dz = -lr, lr do
+						if not running or not activeSocket or myGen ~= snapshotGen then
+							break
+						end
+						streamTerrainChunk(cx0 + dx, cz0 + dz, myGen, true)
+						task.wait()
+					end
+				end
+			end
+		end
+	end
+end)
+
 local function streamFullSnapshot()
 	if not running or not activeSocket then
 		return
@@ -1486,6 +1553,7 @@ local function streamFullSnapshot()
 	table.clear(trackedParts)
 	table.clear(removeQueue)
 	table.clear(sentTerrainKeys)
+	table.clear(terrainChunkHashes)
 	clearAddQueue()
 	clearPropConns()
 	clearDirtyQueue()
@@ -1725,11 +1793,30 @@ local function handleServerMessage(raw)
 		end
 	elseif msg.type == "proximity_prompt" then
 		local pp = msg.id and idToInstance[tostring(msg.id)]
-		if pp and pp:IsA("ProximityPrompt") then
+		if not pp then
+			warn("[RoVolution Client] ProximityPrompt not found for id=", tostring(msg.id))
+		elseif pp:IsA("ProximityPrompt") then
 			if type(fireproximityprompt) == "function" then
-				local ok, err = pcall(fireproximityprompt, pp)
+				local oldLOS = pp.RequiresLineOfSight
+				local oldDist = pp.MaxActivationDistance
+				local oldHold = pp.HoldDuration
+				pcall(function()
+					pp.RequiresLineOfSight = false
+					if oldDist < 500 then pp.MaxActivationDistance = 500 end
+				end)
+				local ok, err = pcall(fireproximityprompt, pp, 0)
 				if not ok then
-					warn("[RoVolution Client] fireproximityprompt failed:", err)
+					ok, err = pcall(fireproximityprompt, pp)
+				end
+				pcall(function()
+					pp.RequiresLineOfSight = oldLOS
+					pp.MaxActivationDistance = oldDist
+					pp.HoldDuration = oldHold
+				end)
+				if ok then
+					print("[RoVolution Client] Triggered ProximityPrompt:", pp.Name, "(id=" .. tostring(msg.id) .. ")")
+				else
+					warn("[RoVolution Client] fireproximityprompt failed:", tostring(err))
 				end
 			else
 				warn("[RoVolution Client] fireproximityprompt is not available in this client runtime.")
