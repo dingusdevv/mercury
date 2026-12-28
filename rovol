@@ -476,8 +476,8 @@ local function analyzeUnionShape(inst)
 	end
 
 	local function castUp(lx, lz)
-		local origin = cf:PointToWorldSpace(Vector3.new(lx, -hy - rayStartOff, lz))
-		local dir = cf:VectorToWorldSpace(Vector3.new(0, rayLen, 0))
+		local origin = cf:PointToWorldSpace(toAxisLocal(lx, -hy - rayStartOff, lz))
+		local dir = cf:VectorToWorldSpace(toAxisLocal(0, rayLen, 0))
 		return Workspace:Raycast(origin, dir, params)
 	end
 
@@ -491,40 +491,61 @@ local function analyzeUnionShape(inst)
 	local c3 = castDown(hx * 0.85, hz * 0.85)
 	local cornerHits = (c0 and 1 or 0) + (c1 and 1 or 0) + (c2 and 1 or 0) + (c3 and 1 or 0)
 
-	local ringHits = 0
 	if not centerHit then
-		for i = 0, 7 do
-			local a = (i / 8) * math.pi * 2
-			if castDown(math.cos(a) * hx * 0.92, math.sin(a) * hz * 0.92) then
-				ringHits += 1
-			end
-		end
-	end
-
-	if not centerHit and (cornerHits >= 3 or ringHits >= 5) then
-		-- Measure hole radius with 8 radial inward checks
-		local sumDist = 0
-		local foundEdges = 0
-		local minR = math.min(hx, hz)
+		-- Cast 8 horizontal radial rays OUTWARD from center and INWARD from outside
+		-- This hits arbitrarily thin circular rings & pit rims with exact precision!
+		local sumInner, foundInner = 0, 0
+		local sumOuter, foundOuter = 0, 0
+		local maxR = math.sqrt(hx * hx + hz * hz) + 2
 		for i = 0, 7 do
 			local angle = (i / 8) * math.pi * 2
 			local dx, dz = math.cos(angle), math.sin(angle)
-			for step = 1, 10 do
-				local frac = (step / 10) * 0.98
-				local hit = castDown(dx * hx * frac, dz * hz * frac)
-				if hit then
-					sumDist += (minR * frac)
-					foundEdges += 1
-					break
+
+			local oOut = cf:PointToWorldSpace(toAxisLocal(0, 0, 0))
+			local dOut = cf:VectorToWorldSpace(toAxisLocal(dx * maxR, 0, dz * maxR))
+			local hIn = Workspace:Raycast(oOut, dOut, params)
+			if hIn then
+				local lp = cf:PointToObjectSpace(hIn.Position)
+				local rDist
+				if axis == "X" then
+					rDist = math.sqrt(lp.Y * lp.Y + lp.Z * lp.Z)
+				elseif axis == "Z" then
+					rDist = math.sqrt(lp.X * lp.X + lp.Y * lp.Y)
+				else
+					rDist = math.sqrt(lp.X * lp.X + lp.Z * lp.Z)
 				end
+				sumInner += rDist
+				foundInner += 1
+			end
+
+			local startDist = maxR
+			local oIn = cf:PointToWorldSpace(toAxisLocal(dx * startDist, 0, dz * startDist))
+			local dIn = cf:VectorToWorldSpace(toAxisLocal(-dx * startDist, 0, -dz * startDist))
+			local hOut = Workspace:Raycast(oIn, dIn, params)
+			if hOut then
+				local lp = cf:PointToObjectSpace(hOut.Position)
+				local rDist
+				if axis == "X" then
+					rDist = math.sqrt(lp.Y * lp.Y + lp.Z * lp.Z)
+				elseif axis == "Z" then
+					rDist = math.sqrt(lp.X * lp.X + lp.Y * lp.Y)
+				else
+					rDist = math.sqrt(lp.X * lp.X + lp.Z * lp.Z)
+				end
+				sumOuter += rDist
+				foundOuter += 1
 			end
 		end
-		if foundEdges >= 4 then
-			local avgR = sumDist / foundEdges
+
+		if foundInner >= 4 and (cornerHits >= 3 or foundInner >= 5) then
+			local avgInner = sumInner / foundInner
+			local avgOuter = (foundOuter >= 4) and (sumOuter / foundOuter) or math.min(hx, hz)
+			local isRing = (cornerHits == 0 and foundInner >= 5)
 			result = {
 				kind = "hole",
-				r = round3(math.max(0.25, avgR)),
-				isRing = (cornerHits == 0 and ringHits >= 5),
+				r = round3(math.max(0.25, avgInner)),
+				orad = isRing and round3(math.max(avgInner + 0.1, avgOuter)) or nil,
+				isRing = isRing,
 				axis = axis,
 			}
 		end
