@@ -1,0 +1,388 @@
+--!strict
+--[[
+    LiveStreamLocalScript.lua
+    Place in: StarterPlayer > StarterPlayerScripts
+
+    Streams the entire Roblox Workspace LIVE (initial snapshot + instant deltas
+    for added, removed, and modified BaseParts, lights, and characters).
+
+    NOTE ON ROBLOX SECURITY:
+    Standard Roblox LocalScripts cannot call HttpService directly (it is
+    server-only). By default, this script streams batched deltas via a
+    RemoteEvent (ReplicatedStorage.LiveStreamEvent) to LiveStreamServerScript.lua,
+    which forwards them to your local Node.js relay server (http://127.0.0.1:8080/ingest).
+
+    Optional: If you run this in a Studio plugin or environment that exposes a
+    WebSocket client, set TRANSPORT = "auto" or "websocket" and configure WS_URL.
+]]
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+
+-- ===================== CONFIGURATION =====================
+local CONFIG = {
+	TICK_RATE_HZ = 20,            -- How often batched property updates flush (20 Hz = 50ms)
+	MAX_BATCH_SIZE = 120,         -- Max deltas per network packet
+	SNAPSHOT_CHUNK_SIZE = 150,    -- Parts per initial snapshot chunk
+	INCLUDE_TERRAIN = false,      -- Skip huge Terrain voxel instance
+	TRACK_CHARACTERS = true,      -- Stream moving player characters
+	IGNORE_CLASS_NAMES = {
+		Terrain = true,
+	},
+	-- "remote_event" (standard Roblox Studio / live game)
+	-- "websocket"    (only for environments with WebSocket.connect)
+	-- "auto"         (uses WebSocket if available, else RemoteEvent)
+	TRANSPORT = "remote_event",
+	WS_URL = "ws://127.0.0.1:8080/roblox",
+}
+
+-- ===================== STATE =====================
+local instanceToId: { [Instance]: string } = {}
+local connectionsByInst: { [Instance]: { RBXScriptConnection } } = {}
+local dirtyUpdates: { [string]: { [string]: any } } = {}
+local pendingEvents: { { [string]: any } } = {}
+local nextNumericId = 1
+local activeSocket: any = nil
+local remoteEvent: RemoteEvent? = nil
+local elapsed = 0
+
+-- ===================== TRANSPORT SETUP =====================
+local function setupTransport()
+	if CONFIG.TRANSPORT == "websocket" or CONFIG.TRANSPORT == "auto" then
+		local wsGlobal = (getfenv() :: any).WebSocket
+		if wsGlobal and type(wsGlobal.connect) == "function" then
+			local ok, sock = pcall(wsGlobal.connect, CONFIG.WS_URL)
+			if ok and sock then
+				activeSocket = sock
+				print("[LiveStream] Connected via WebSocket:", CONFIG.WS_URL)
+				return
+			end
+		end
+	end
+
+	-- Standard Roblox RemoteEvent relay
+	local ev = ReplicatedStorage:FindFirstChild("LiveStreamEvent")
+	if not ev then
+		ev = ReplicatedStorage:WaitForChild("LiveStreamEvent", 10)
+	end
+	if ev and ev:IsA("RemoteEvent") then
+		remoteEvent = ev
+		print("[LiveStream] Using RemoteEvent relay: ReplicatedStorage.LiveStreamEvent")
+	else
+		warn("[LiveStream] ReplicatedStorage.LiveStreamEvent not found. Make sure LiveStreamServerScript.lua is in ServerScriptService.")
+	end
+end
+
+local function sendPacket(packet: { [string]: any })
+	local ok, encoded = pcall(HttpService.JSONEncode, HttpService, packet)
+	if not ok then
+		warn("[LiveStream] JSONEncode failed:", encoded)
+		return
+	end
+
+	if activeSocket then
+		pcall(function()
+			activeSocket:Send(encoded)
+		end)
+	elseif remoteEvent then
+		remoteEvent:FireServer(encoded)
+	end
+end
+
+-- ===================== SERIALIZATION HELPERS =====================
+local function getId(inst: Instance): string
+	local existing = instanceToId[inst]
+	if existing then
+		return existing
+	end
+	local id = tostring(nextNumericId)
+	nextNumericId += 1
+	instanceToId[inst] = id
+	return id
+end
+
+local function round(n: number): number
+	return math.floor(n * 1000 + 0.5) / 1000
+end
+
+local function serializeCFrame(cf: CFrame): { number }
+	local x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22 = cf:GetComponents()
+	return {
+		round(x), round(y), round(z),
+		round(r00), round(r01), round(r02),
+		round(r10), round(r11), round(r12),
+		round(r20), round(r21), round(r22),
+	}
+end
+
+local function serializeVector3(v: Vector3): { number }
+	return { round(v.X), round(v.Y), round(v.Z) }
+end
+
+local function serializeColor(c: Color3): { number }
+	return {
+		math.floor(c.R * 255 + 0.5),
+		math.floor(c.G * 255 + 0.5),
+		math.floor(c.B * 255 + 0.5),
+	}
+end
+
+local function getPartShape(part: BasePart): string
+	if part:IsA("WedgePart") then
+		return "Wedge"
+	elseif part:IsA("CornerWedgePart") then
+		return "CornerWedge"
+	elseif part:IsA("TrussPart") then
+		return "Block"
+	elseif part:IsA("Part") then
+		return part.Shape.Name -- "Block", "Ball", "Cylinder", "Wedge", "CornerWedge"
+	elseif part:IsA("MeshPart") then
+		return "MeshPart"
+	end
+	return "Block"
+end
+
+local function shouldTrack(inst: Instance): boolean
+	if CONFIG.IGNORE_CLASS_NAMES[inst.ClassName] then
+		return false
+	end
+	if inst:IsA("BasePart") then
+		if not CONFIG.TRACK_CHARACTERS then
+			for _, plr in ipairs(Players:GetPlayers()) do
+				if plr.Character and inst:IsDescendantOf(plr.Character) then
+					return false
+				end
+			end
+		end
+		return true
+	end
+	return false
+end
+
+local function serializePart(part: BasePart): { [string]: any }
+	local data: { [string]: any } = {
+		id = getId(part),
+		name = part.Name,
+		className = part.ClassName,
+		shape = getPartShape(part),
+		cf = serializeCFrame(part.CFrame),
+		size = serializeVector3(part.Size),
+		color = serializeColor(part.Color),
+		material = part.Material.Name,
+		transparency = round(part.Transparency),
+		reflectance = round(part.Reflectance),
+		anchored = part.Anchored,
+		canCollide = part.CanCollide,
+		castShadow = part.CastShadow,
+		parentName = part.Parent and part.Parent.Name or "Workspace",
+	}
+
+	if part:IsA("MeshPart") and part.MeshId ~= "" then
+		data.meshId = part.MeshId
+	end
+
+	-- Include first attached PointLight / SpotLight / SurfaceLight color if present
+	local light = part:FindFirstChildWhichIsA("Light")
+	if light then
+		data.light = {
+			type = light.ClassName,
+			color = serializeColor(light.Color),
+			brightness = round(light.Brightness),
+			range = if light:IsA("PointLight") or light:IsA("SpotLight") then round(light.Range) else 12,
+		}
+	end
+
+	return data
+end
+
+-- ===================== CHANGE TRACKING =====================
+local function queuePropertyUpdate(part: BasePart, field: string, value: any)
+	local id = instanceToId[part]
+	if not id then return end
+	local entry = dirtyUpdates[id]
+	if not entry then
+		entry = { id = id }
+		dirtyUpdates[id] = entry
+	end
+	entry[field] = value
+end
+
+local function untrackInstance(inst: Instance)
+	local conns = connectionsByInst[inst]
+	if conns then
+		for _, c in ipairs(conns) do
+			c:Disconnect()
+		end
+		connectionsByInst[inst] = nil
+	end
+
+	local id = instanceToId[inst]
+	if id then
+		instanceToId[inst] = nil
+		dirtyUpdates[id] = nil
+		table.insert(pendingEvents, {
+			op = "remove",
+			id = id,
+		})
+	end
+end
+
+local function trackPart(part: BasePart, emitAdd: boolean)
+	if connectionsByInst[part] then return end
+	local id = getId(part)
+	local conns: { RBXScriptConnection } = {}
+	connectionsByInst[part] = conns
+
+	local function bind(prop: string, serializer: () -> any)
+		table.insert(conns, part:GetPropertyChangedSignal(prop):Connect(function()
+			queuePropertyUpdate(part, prop == "CFrame" and "cf" or string.lower(string.sub(prop, 1, 1)) .. string.sub(prop, 2), serializer())
+		end))
+	end
+
+	bind("CFrame", function() return serializeCFrame(part.CFrame) end)
+	bind("Size", function() return serializeVector3(part.Size) end)
+	bind("Color", function() return serializeColor(part.Color) end)
+	bind("Material", function() return part.Material.Name end)
+	bind("Transparency", function() return round(part.Transparency) end)
+	bind("Reflectance", function() return round(part.Reflectance) end)
+	bind("Anchored", function() return part.Anchored end)
+	bind("CanCollide", function() return part.CanCollide end)
+	bind("CastShadow", function() return part.CastShadow end)
+	bind("Name", function() return part.Name end)
+
+	if part:IsA("Part") then
+		table.insert(conns, part:GetPropertyChangedSignal("Shape"):Connect(function()
+			queuePropertyUpdate(part, "shape", getPartShape(part))
+		end))
+	end
+
+	-- Re-send part if a light is added/removed inside it
+	table.insert(conns, part.ChildAdded:Connect(function(child)
+		if child:IsA("Light") then
+			queuePropertyUpdate(part, "light", {
+				type = child.ClassName,
+				color = serializeColor(child.Color),
+				brightness = round(child.Brightness),
+				range = if child:IsA("PointLight") or child:IsA("SpotLight") then round(child.Range) else 12,
+			})
+		end
+	end))
+
+	table.insert(conns, part.ChildRemoved:Connect(function(child)
+		if child:IsA("Light") then
+			queuePropertyUpdate(part, "light", false)
+		end
+	end))
+
+	if emitAdd then
+		table.insert(pendingEvents, {
+			op = "add",
+			data = serializePart(part),
+		})
+	end
+end
+
+-- ===================== INITIAL SNAPSHOT =====================
+local function sendInitialSnapshot()
+	local parts: { { [string]: any } } = {}
+	for _, desc in ipairs(workspace:GetDescendants()) do
+		if desc:IsA("BasePart") and shouldTrack(desc) then
+			trackPart(desc, false)
+			table.insert(parts, serializePart(desc))
+		end
+	end
+
+	local totalChunks = math.max(1, math.ceil(#parts / CONFIG.SNAPSHOT_CHUNK_SIZE))
+	for chunkIdx = 1, totalChunks do
+		local startIdx = (chunkIdx - 1) * CONFIG.SNAPSHOT_CHUNK_SIZE + 1
+		local endIdx = math.min(chunkIdx * CONFIG.SNAPSHOT_CHUNK_SIZE, #parts)
+		local slice = {}
+		for i = startIdx, endIdx do
+			table.insert(slice, parts[i])
+		end
+
+		sendPacket({
+			type = "snapshot",
+			chunk = chunkIdx,
+			totalChunks = totalChunks,
+			clear = (chunkIdx == 1),
+			ts = os.clock(),
+			placeId = game.PlaceId,
+			parts = slice,
+		})
+		if totalChunks > 1 then
+			task.wait(0.02)
+		end
+	end
+
+	print(string.format("[LiveStream] Sent initial snapshot: %d parts across %d chunk(s)", #parts, totalChunks))
+end
+
+-- ===================== FLUSH LOOP =====================
+local function flushDeltas()
+	local batch: { { [string]: any } } = {}
+
+	-- High priority: adds and removes
+	while #pendingEvents > 0 and #batch < CONFIG.MAX_BATCH_SIZE do
+		local ev = table.remove(pendingEvents, 1)
+		if ev then
+			table.insert(batch, ev)
+		end
+	end
+
+	-- Coalesced property updates
+	for id, fields in pairs(dirtyUpdates) do
+		if #batch >= CONFIG.MAX_BATCH_SIZE then
+			break
+		end
+		table.insert(batch, {
+			op = "update",
+			id = id,
+			fields = fields,
+		})
+		dirtyUpdates[id] = nil
+	end
+
+	if #batch > 0 then
+		sendPacket({
+			type = "delta",
+			ts = os.clock(),
+			ops = batch,
+		})
+	end
+end
+
+-- ===================== BOOTSTRAP =====================
+setupTransport()
+
+workspace.DescendantAdded:Connect(function(inst)
+	if inst:IsA("BasePart") and shouldTrack(inst) then
+		-- Wait one frame so Roblox finishes setting initial properties
+		task.defer(function()
+			if inst:IsDescendantOf(workspace) and shouldTrack(inst) then
+				trackPart(inst, true)
+			end
+		end)
+	end
+end)
+
+workspace.DescendantRemoving:Connect(function(inst)
+	if instanceToId[inst] then
+		untrackInstance(inst)
+	end
+end)
+
+-- Send initial snapshot of the whole workspace
+task.defer(sendInitialSnapshot)
+
+-- Flush live updates at configured tick rate
+local tickInterval = 1 / CONFIG.TICK_RATE_HZ
+RunService.Heartbeat:Connect(function(dt)
+	elapsed += dt
+	if elapsed >= tickInterval then
+		elapsed = 0
+		flushDeltas()
+	end
+end)
