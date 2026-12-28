@@ -6,6 +6,7 @@ local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
 local Lighting = game:GetService("Lighting")
+local CoreGui = game:GetService("CoreGui")
 local RunService = game:GetService("RunService")
 
 local LocalPlayer = Players.LocalPlayer
@@ -16,7 +17,7 @@ local CONFIG = {
 	CHUNK_MAX_BYTES = 256 * 1024,    -- Target max JSON bytes per WebSocket frame
 	FRAME_BUDGET_MS = 10,            -- Serialize budget per frame so client stays responsive
 	LIVE_FLUSH_INTERVAL = 0.05,      -- Fast live flush for StreamingEnabled / new spawns
-	PART_SYNC_INTERVAL = 0.05,       -- Live unanchored / dynamic part sync interval
+	PART_SYNC_INTERVAL = 1 / 240,       -- Live unanchored / dynamic part sync interval
 	SYNC_MODE = "character",         -- "character" or "camera"
 	ZERO_VELOCITY = true,
 	RECONNECT_DELAY = 2,
@@ -25,7 +26,9 @@ local CONFIG = {
 	INCLUDE_OTHER_PLAYERS = true,   -- Set true if you also want other player rigs streamed
 	STREAM_TERRAIN = true,
 	RECONSTRUCT_UNIONS = true,       -- Raycast UnionOperations to recover holes, wedges, and cutouts
-	UNION_VOXEL_RES = 10,             -- Column resolution for complex union fallback (4-10)           -- Stream Terrain water properties, Clouds, and voxels
+	UNION_VOXEL_RES = 10,
+	STREAM_PLAYER_GUI = true,        -- Stream all LocalPlayer.PlayerGui (excludes CoreGui)
+	ALLOWED_COREGUI_FOLDER = "d2f8b9bbfa3bbb10e639f4d2c3004c9100f024ff1ea6def71d43701f05f3d03b",             -- Column resolution for complex union fallback (4-10)           -- Stream Terrain water properties, Clouds, and voxels
 	TERRAIN_CHUNK_VOXELS = 32,       -- Voxels per chunk edge (multiple of 4; 32 = 128 studs)
 	TERRAIN_RADIUS_CHUNKS = 3,       -- Streams (2*R+1)^2 horizontal chunks around focus pos
 	TERRAIN_MIN_Y = -64,             -- Min terrain Y in studs (aligned to 4)
@@ -187,7 +190,7 @@ local function isStreamableClass(inst)
 	if inst:IsA("Beam") or inst:IsA("Trail") or inst:IsA("Highlight") then
 		return true
 	end
-	if inst:IsA("SurfaceGui") or inst:IsA("BillboardGui") then
+	if inst:IsA("ScreenGui") or inst:IsA("SurfaceGui") or inst:IsA("BillboardGui") then
 		return true
 	end
 	if inst:IsA("GuiObject") or inst:IsA("UICorner") or inst:IsA("UIStroke") or inst:IsA("UIGradient") then
@@ -307,9 +310,12 @@ local WATCHED_EXTRA_PROPS = {
 	Texture = true, FillColor = true, OutlineColor = true,
 	FillTransparency = true, OutlineTransparency = true,
 	Rate = true, Heat = true, Size = true, Opacity = true,
-	Text = true, TextColor3 = true, Visible = true,
-	Image = true, ImageColor3 = true, BackgroundColor3 = true,
-	BackgroundTransparency = true, Position = true,
+	Text = true, TextColor3 = true, TextTransparency = true, Visible = true,
+	Image = true, ImageColor3 = true, ImageTransparency = true,
+	BackgroundColor3 = true, BackgroundTransparency = true,
+	Position = true, Rotation = true, ZIndex = true,
+	StudsOffset = true, MaxDistance = true, AlwaysOnTop = true,
+	Face = true, DisplayOrder = true,
 }
 
 local function watchInstanceChanges(inst)
@@ -322,7 +328,7 @@ local function watchInstanceChanges(inst)
 				markDirty(inst)
 			end
 		end)
-	elseif inst:IsA("Light") or inst:IsA("Decal") or inst:IsA("Texture") or inst:IsA("Fire") or inst:IsA("Smoke") or inst:IsA("Sparkles") or inst:IsA("ParticleEmitter") or inst:IsA("Highlight") or inst:IsA("GuiObject") then
+	elseif inst:IsA("Light") or inst:IsA("Decal") or inst:IsA("Texture") or inst:IsA("Fire") or inst:IsA("Smoke") or inst:IsA("Sparkles") or inst:IsA("ParticleEmitter") or inst:IsA("Highlight") or inst:IsA("GuiObject") or inst:IsA("LayerCollector") then
 		propConns[inst] = inst.Changed:Connect(function(prop)
 			if WATCHED_EXTRA_PROPS[prop] then
 				markDirty(inst)
@@ -354,7 +360,7 @@ local function analyzeUnionShape(inst)
 	if not inst:IsA("BasePart") then return nil end
 
 	local size = inst.Size
-	if size.X < 0.2 or size.Y < 0.2 or size.Z < 0.2 then return nil end
+	if size.X < 0.1 or size.Y < 0.02 or size.Z < 0.1 then return nil end
 
 	local prevCanQuery = safeGet(inst, "CanQuery")
 	local toggledQuery = false
@@ -387,7 +393,7 @@ local function analyzeUnionShape(inst)
 
 	local result = nil
 
-	-- 1. Check for center hole (e.g., hollow pit/ring)
+	-- 1. Check for center hole (supports BOTH square-with-hole AND thin circular rings!)
 	local centerHit = castDown(0, 0)
 	local c0 = castDown(-hx * 0.85, -hz * 0.85)
 	local c1 = castDown(hx * 0.85, -hz * 0.85)
@@ -395,7 +401,17 @@ local function analyzeUnionShape(inst)
 	local c3 = castDown(hx * 0.85, hz * 0.85)
 	local cornerHits = (c0 and 1 or 0) + (c1 and 1 or 0) + (c2 and 1 or 0) + (c3 and 1 or 0)
 
-	if not centerHit and cornerHits >= 3 then
+	local ringHits = 0
+	if not centerHit then
+		for i = 0, 7 do
+			local a = (i / 8) * math.pi * 2
+			if castDown(math.cos(a) * hx * 0.92, math.sin(a) * hz * 0.92) then
+				ringHits += 1
+			end
+		end
+	end
+
+	if not centerHit and (cornerHits >= 3 or ringHits >= 5) then
 		-- Measure hole radius with 8 radial inward checks
 		local sumDist = 0
 		local foundEdges = 0
@@ -403,8 +419,8 @@ local function analyzeUnionShape(inst)
 		for i = 0, 7 do
 			local angle = (i / 8) * math.pi * 2
 			local dx, dz = math.cos(angle), math.sin(angle)
-			for step = 1, 6 do
-				local frac = (step / 6) * 0.9
+			for step = 1, 10 do
+				local frac = (step / 10) * 0.98
 				local hit = castDown(dx * hx * frac, dz * hz * frac)
 				if hit then
 					sumDist += (minR * frac)
@@ -413,11 +429,12 @@ local function analyzeUnionShape(inst)
 				end
 			end
 		end
-		if foundEdges >= 5 then
+		if foundEdges >= 4 then
 			local avgR = sumDist / foundEdges
 			result = {
 				kind = "hole",
 				r = round3(math.max(0.25, avgR)),
+				isRing = (cornerHits == 0 and ringHits >= 5),
 			}
 		end
 	end
@@ -537,9 +554,18 @@ local function serializeInstance(inst)
 		return nil
 	end
 
+	local pgui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	local allowedCoreFolder = CoreGui:FindFirstChild(CONFIG.ALLOWED_COREGUI_FOLDER)
+	local isUiTree = false
+	if pgui and inst:IsDescendantOf(pgui) then
+		isUiTree = true
+	elseif allowedCoreFolder and inst:IsDescendantOf(allowedCoreFolder) then
+		isUiTree = true
+	end
+
 	local parent = inst.Parent
 	local parentId = nil
-	while parent and parent ~= Workspace do
+	while parent and parent ~= Workspace and parent ~= pgui and parent ~= allowedCoreFolder and parent ~= CoreGui do
 		if isStreamableClass(parent) then
 			parentId = getOrCreateId(parent)
 			break
@@ -554,6 +580,8 @@ local function serializeInstance(inst)
 	}
 	if parentId then
 		data.p = parentId
+	elseif isUiTree then
+		data.root = "playergui"
 	end
 
 	if inst:IsA("BasePart") then
@@ -748,6 +776,12 @@ local function serializeInstance(inst)
 		data.co2 = serializeColor(inst.OutlineColor)
 		data.tr2 = round3(inst.OutlineTransparency)
 		data.dm = inst.DepthMode.Name
+	elseif inst:IsA("ScreenGui") then
+		data.en = inst.Enabled
+		data.do_ = inst.DisplayOrder
+		data.ig = inst.IgnoreGuiInset
+		data.zb = inst.ZIndexBehavior.Name
+		data.rs = inst.ResetOnSpawn
 	elseif inst:IsA("SurfaceGui") then
 		data.en = inst.Enabled
 		data.fa = inst.Face.Name
@@ -1363,11 +1397,37 @@ local function streamFullSnapshot()
 		if clouds then sendJson({ type = "clouds_update", clouds = clouds }) end
 	end
 
+	-- Stream PlayerGui + ONLY the explicitly allowlisted CoreGui folder
+	local uiItems = {}
+	if CONFIG.STREAM_PLAYER_GUI then
+		local roots = {}
+		local pgui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if pgui then table.insert(roots, pgui) end
+		pcall(function()
+			local cgFolder = CoreGui:FindFirstChild(CONFIG.ALLOWED_COREGUI_FOLDER)
+			if cgFolder then table.insert(roots, cgFolder) end
+		end)
+		for _, root in ipairs(roots) do
+			for _, desc in ipairs(root:GetDescendants()) do
+				if not running or not activeSocket or myGen ~= snapshotGen then
+					return
+				end
+				if desc.Name ~= "RoVolutionHUD" and isStreamableClass(desc) then
+					local s = serializeInstance(desc)
+					if s then uiItems[#uiItems + 1] = s end
+				end
+			end
+		end
+	end
+
 	-- Stream strictly in dependency order so parents always arrive before children.
 	sendChunkedItems(containers, myGen)
 	sendChunkedItems(partItems, myGen)
 	sendChunkedItems(attachments, myGen)
 	sendChunkedItems(extras, myGen)
+	if #uiItems > 0 then
+		sendChunkedItems(uiItems, myGen)
+	end
 
 	sendJson({ type = "world_snapshot_end", total = totalCount })
 	print(string.format("[RoVolution Client] World snapshot complete (%d instances).", totalCount))
@@ -1459,6 +1519,14 @@ local function handleServerMessage(raw)
 		applyPlayerMove(msg)
 	elseif msg.type == "request_snapshot" then
 		task.spawn(streamFullSnapshot)
+	elseif msg.type == "ui_click" then
+		local btn = msg.id and idToInstance[tostring(msg.id)]
+		if btn and btn:IsA("GuiButton") then
+			if type(firesignal) == "function" then
+				pcall(firesignal, btn.MouseButton1Click)
+				pcall(firesignal, btn.Activated)
+			end
+		end
 	elseif msg.type == "welcome" then
 		print(string.format("[RoVolution Client] Connected (id=%s, studios=%s)", tostring(msg.id), tostring(msg.studios)))
 	end
@@ -1485,6 +1553,38 @@ local function hookLiveStreaming()
 		end
 		queueAdd(inst)
 	end))
+
+	if CONFIG.STREAM_PLAYER_GUI then
+		local function hookUiRoot(root)
+			table.insert(connections, root.DescendantAdded:Connect(function(inst)
+				if not running or not activeSocket then return end
+				if inst.Name == "RoVolutionHUD" then return end
+				if isStreamableClass(inst) then
+					queueAdd(inst)
+				end
+			end))
+			table.insert(connections, root.DescendantRemoving:Connect(function(inst)
+				if not running or not activeSocket then return end
+				if propConns[inst] then
+					pcall(function() propConns[inst]:Disconnect() end)
+					propConns[inst] = nil
+				end
+				dirtySet[inst] = nil
+				local id = instanceToId[inst]
+				if id then
+					instanceToId[inst] = nil
+					idToInstance[id] = nil
+					table.insert(removeQueue, id)
+				end
+			end))
+		end
+		local pgui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if pgui then hookUiRoot(pgui) end
+		pcall(function()
+			local cgFolder = CoreGui:FindFirstChild(CONFIG.ALLOWED_COREGUI_FOLDER)
+			if cgFolder then hookUiRoot(cgFolder) end
+		end)
+	end
 
 	table.insert(connections, Workspace.DescendantRemoving:Connect(function(inst)
 		if not running or not activeSocket then
@@ -1552,13 +1652,11 @@ local function hookLiveStreaming()
 		end
 	end)
 
-	-- Realtime property-change flusher (anchored & unanchored parts, lights, decals, effects)
+	-- Realtime property-change flusher driven by RunService.Heartbeat (scales up to 240Hz!)
 	if CONFIG.WATCH_PART_CHANGES then
-		task.spawn(function()
-			while running and activeSocket do
-				task.wait(0.08)
-				if not activeSocket then break end
-				if dirtyHead <= dirtyTail then
+		table.insert(connections, RunService.Heartbeat:Connect(function()
+			if not running or not activeSocket then return end
+			if dirtyHead <= dirtyTail then
 					local patches = {}
 					while true do
 						local inst = popDirty()
@@ -1610,19 +1708,46 @@ local function hookLiveStreaming()
 									id = id,
 									enabled = inst.Enabled,
 								}
+							elseif inst:IsA("BillboardGui") then
+								patches[#patches + 1] = {
+									id = id,
+									enabled = inst.Enabled,
+									sz = serializeUDim2(inst.Size),
+									so = serializeVector3(inst.StudsOffset),
+									md = round2(inst.MaxDistance),
+									ab = inst.AlwaysOnTop,
+								}
+							elseif inst:IsA("SurfaceGui") then
+								patches[#patches + 1] = {
+									id = id,
+									enabled = inst.Enabled,
+									ab = inst.AlwaysOnTop,
+								}
+							elseif inst:IsA("ScreenGui") then
+								patches[#patches + 1] = {
+									id = id,
+									enabled = inst.Enabled,
+									displayOrder = inst.DisplayOrder,
+								}
 							elseif inst:IsA("GuiObject") then
 								local p = {
 									id = id,
 									visible = inst.Visible,
 									bg = serializeColor(inst.BackgroundColor3),
 									bt = round3(inst.BackgroundTransparency),
+									sz = serializeUDim2(inst.Size),
+									ps = serializeUDim2(inst.Position),
+									ro = round2(inst.Rotation),
+									zi = inst.ZIndex,
 								}
 								if inst:IsA("TextLabel") or inst:IsA("TextButton") then
 									p.text = inst.Text
 									p.tc = serializeColor(inst.TextColor3)
+									p.tt = round3(inst.TextTransparency)
 								elseif inst:IsA("ImageLabel") or inst:IsA("ImageButton") then
 									p.image = inst.Image
 									p.ic = serializeColor(inst.ImageColor3)
+									p.it = round3(inst.ImageTransparency)
 								end
 								patches[#patches + 1] = p
 							end
@@ -1639,8 +1764,7 @@ local function hookLiveStreaming()
 						end
 					end
 				end
-			end
-		end)
+		end))
 	end
 
 	-- Dynamic unanchored part updates (no 80-part cap!)
