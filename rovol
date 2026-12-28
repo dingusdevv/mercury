@@ -196,7 +196,7 @@ local function isStreamableClass(inst)
 	if inst:IsA("GuiObject") or inst:IsA("UICorner") or inst:IsA("UIStroke") or inst:IsA("UIGradient") then
 		return true
 	end
-	if inst:IsA("UIListLayout") or inst:IsA("UIGridLayout") or inst:IsA("UIPadding") or inst:IsA("UIAspectRatioConstraint") or inst:IsA("UISizeConstraint") or inst:IsA("UITextSizeConstraint") then
+	if inst:IsA("UIListLayout") or inst:IsA("UIGridLayout") or inst:IsA("UIPadding") or inst:IsA("UIAspectRatioConstraint") or inst:IsA("UISizeConstraint") or inst:IsA("UITextSizeConstraint") or inst:IsA("UIScale") or inst:IsA("CanvasGroup") then
 		return true
 	end
 	if inst:IsA("Tool") or inst:IsA("Accoutrement") or inst:IsA("Shirt") or inst:IsA("Pants") or inst:IsA("BodyColors") or inst:IsA("CharacterMesh") then
@@ -316,6 +316,8 @@ local WATCHED_EXTRA_PROPS = {
 	Position = true, Rotation = true, ZIndex = true,
 	StudsOffset = true, MaxDistance = true, AlwaysOnTop = true,
 	Face = true, DisplayOrder = true,
+	Scale = true, GroupTransparency = true, GroupColor3 = true,
+	PlaceholderText = true, PlaceholderColor3 = true,
 }
 
 local function watchInstanceChanges(inst)
@@ -328,7 +330,7 @@ local function watchInstanceChanges(inst)
 				markDirty(inst)
 			end
 		end)
-	elseif inst:IsA("Light") or inst:IsA("Decal") or inst:IsA("Texture") or inst:IsA("Fire") or inst:IsA("Smoke") or inst:IsA("Sparkles") or inst:IsA("ParticleEmitter") or inst:IsA("Highlight") or inst:IsA("GuiObject") or inst:IsA("LayerCollector") then
+	elseif inst:IsA("Light") or inst:IsA("Decal") or inst:IsA("Texture") or inst:IsA("Fire") or inst:IsA("Smoke") or inst:IsA("Sparkles") or inst:IsA("ParticleEmitter") or inst:IsA("Highlight") or inst:IsA("GuiObject") or inst:IsA("LayerCollector") or inst:IsA("UIScale") then
 		propConns[inst] = inst.Changed:Connect(function(prop)
 			if WATCHED_EXTRA_PROPS[prop] then
 				markDirty(inst)
@@ -375,13 +377,32 @@ local function analyzeUnionShape(inst)
 	params.IgnoreWater = true
 
 	local cf = inst.CFrame
+	local axis = "Y"
+	if size.X < size.Y and size.X < size.Z then
+		axis = "X"
+	elseif size.Z < size.Y and size.Z < size.X then
+		axis = "Z"
+	end
+
 	local hx, hy, hz = size.X * 0.5, size.Y * 0.5, size.Z * 0.5
-	local rayStartOff = math.max(0.5, size.Y * 0.1)
-	local rayLen = size.Y + rayStartOff * 2
+	if axis == "X" then
+		hx, hy, hz = size.Y * 0.5, size.X * 0.5, size.Z * 0.5
+	elseif axis == "Z" then
+		hx, hy, hz = size.X * 0.5, size.Z * 0.5, size.Y * 0.5
+	end
+
+	local rayStartOff = math.max(0.5, hy * 0.25)
+	local rayLen = hy * 2 + rayStartOff * 2
+
+	local function toAxisLocal(lx, ly, lz)
+		if axis == "X" then return Vector3.new(ly, lx, lz) end
+		if axis == "Z" then return Vector3.new(lx, lz, ly) end
+		return Vector3.new(lx, ly, lz)
+	end
 
 	local function castDown(lx, lz)
-		local origin = cf:PointToWorldSpace(Vector3.new(lx, hy + rayStartOff, lz))
-		local dir = cf:VectorToWorldSpace(Vector3.new(0, -rayLen, 0))
+		local origin = cf:PointToWorldSpace(toAxisLocal(lx, hy + rayStartOff, lz))
+		local dir = cf:VectorToWorldSpace(toAxisLocal(0, -rayLen, 0))
 		return Workspace:Raycast(origin, dir, params)
 	end
 
@@ -435,6 +456,7 @@ local function analyzeUnionShape(inst)
 				kind = "hole",
 				r = round3(math.max(0.25, avgR)),
 				isRing = (cornerHits == 0 and ringHits >= 5),
+				axis = axis,
 			}
 		end
 	end
@@ -565,7 +587,7 @@ local function serializeInstance(inst)
 
 	local parent = inst.Parent
 	local parentId = nil
-	while parent and parent ~= Workspace and parent ~= pgui and parent ~= allowedCoreFolder and parent ~= CoreGui do
+	while parent and parent ~= Workspace and parent ~= pgui and parent ~= CoreGui do
 		if isStreamableClass(parent) then
 			parentId = getOrCreateId(parent)
 			break
@@ -776,7 +798,9 @@ local function serializeInstance(inst)
 		data.co2 = serializeColor(inst.OutlineColor)
 		data.tr2 = round3(inst.OutlineTransparency)
 		data.dm = inst.DepthMode.Name
-	elseif inst:IsA("ScreenGui") then
+	elseif inst:IsA("UIScale") then
+								patches[#patches + 1] = { id = id, scale = round3(inst.Scale) }
+							elseif inst:IsA("ScreenGui") then
 		data.en = inst.Enabled
 		data.do_ = inst.DisplayOrder
 		data.ig = inst.IgnoreGuiInset
@@ -814,12 +838,25 @@ local function serializeInstance(inst)
 		data.bt = round3(inst.BackgroundTransparency)
 		data.bp = inst.BorderSizePixel
 		data.zi = inst.ZIndex
+		if inst.Parent and inst.Parent:IsA("ScreenGui") then
+			local cam = Workspace.CurrentCamera
+			if cam then
+				local vp = cam.ViewportSize
+				if vp.X > 0 and vp.Y > 0 then
+					data.vp = { math.floor(vp.X), math.floor(vp.Y) }
+					local ap = inst.AbsolutePosition
+					local asz = inst.AbsoluteSize
+					data.np = { round3(ap.X / vp.X), round3(ap.Y / vp.Y) }
+					data.ns = { round3(asz.X / vp.X), round3(asz.Y / vp.Y) }
+				end
+			end
+		end
 		data.ro = round2(inst.Rotation)
 		data.cd = inst.ClipsDescendants
 		if inst.LayoutOrder ~= 0 then data.lo = inst.LayoutOrder end
 		if inst.AutomaticSize.Name ~= "None" then data.as = inst.AutomaticSize.Name end
 		if inst.SizeConstraint.Name ~= "RelativeXY" then data.scon = inst.SizeConstraint.Name end
-		if inst:IsA("TextLabel") or inst:IsA("TextButton") then
+		if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then
 			data.txt = inst.Text
 			data.tc = serializeColor(inst.TextColor3)
 			data.tt = round3(inst.TextTransparency)
@@ -831,12 +868,23 @@ local function serializeInstance(inst)
 			data.ya = inst.TextYAlignment.Name
 			data.st = round3(inst.TextStrokeTransparency)
 			data.sc = serializeColor(inst.TextStrokeColor3)
+			if inst:IsA("TextBox") then
+				data.pt = inst.PlaceholderText
+				data.pc = serializeColor(inst.PlaceholderColor3)
+				data.ctf = inst.ClearTextOnFocus
+			end
 		elseif inst:IsA("ImageLabel") or inst:IsA("ImageButton") then
 			data.im = inst.Image
 			data.ic = serializeColor(inst.ImageColor3)
 			data.it = round3(inst.ImageTransparency)
 			data.sm = inst.ScaleType.Name
 		end
+		if inst:IsA("CanvasGroup") then
+			data.gt = round3(inst.GroupTransparency)
+			data.gc = serializeColor(inst.GroupColor3)
+		end
+	elseif inst:IsA("UIScale") then
+		data.sc = round3(inst.Scale)
 	elseif inst:IsA("UICorner") then
 		data.cr = serializeUDim(inst.CornerRadius)
 	elseif inst:IsA("UIStroke") then
@@ -1400,24 +1448,34 @@ local function streamFullSnapshot()
 	-- Stream PlayerGui + ONLY the explicitly allowlisted CoreGui folder
 	local uiItems = {}
 	if CONFIG.STREAM_PLAYER_GUI then
-		local roots = {}
 		local pgui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
-		if pgui then table.insert(roots, pgui) end
-		pcall(function()
-			local cgFolder = CoreGui:FindFirstChild(CONFIG.ALLOWED_COREGUI_FOLDER)
-			if cgFolder then table.insert(roots, cgFolder) end
-		end)
-		for _, root in ipairs(roots) do
-			for _, desc in ipairs(root:GetDescendants()) do
-				if not running or not activeSocket or myGen ~= snapshotGen then
-					return
-				end
+		if pgui then
+			for _, desc in ipairs(pgui:GetDescendants()) do
+				if not running or not activeSocket or myGen ~= snapshotGen then return end
 				if desc.Name ~= "RoVolutionHUD" and isStreamableClass(desc) then
 					local s = serializeInstance(desc)
 					if s then uiItems[#uiItems + 1] = s end
 				end
 			end
 		end
+		pcall(function()
+			local cgFolder = CoreGui:FindFirstChild(CONFIG.ALLOWED_COREGUI_FOLDER)
+			if cgFolder then
+				uiItems[#uiItems + 1] = {
+					id = getOrCreateId(cgFolder),
+					n = cgFolder.Name,
+					c = "Folder",
+					root = "playergui",
+				}
+				for _, desc in ipairs(cgFolder:GetDescendants()) do
+					if not running or not activeSocket or myGen ~= snapshotGen then return end
+					if isStreamableClass(desc) then
+						local s = serializeInstance(desc)
+						if s then uiItems[#uiItems + 1] = s end
+					end
+				end
+			end
+		end)
 	end
 
 	-- Stream strictly in dependency order so parents always arrive before children.
@@ -1519,6 +1577,19 @@ local function handleServerMessage(raw)
 		applyPlayerMove(msg)
 	elseif msg.type == "request_snapshot" then
 		task.spawn(streamFullSnapshot)
+	elseif msg.type == "ui_text" then
+		local tb = msg.id and idToInstance[tostring(msg.id)]
+		if tb and tb:IsA("TextBox") then
+			if type(msg.text) == "string" then
+				tb.Text = msg.text
+			end
+			if msg.enter then
+				if type(firesignal) == "function" then
+					pcall(firesignal, tb.FocusLost, true)
+				end
+				pcall(function() tb:ReleaseFocus(true) end)
+			end
+		end
 	elseif msg.type == "ui_click" then
 		local btn = msg.id and idToInstance[tostring(msg.id)]
 		if btn and btn:IsA("GuiButton") then
@@ -1740,7 +1811,11 @@ local function hookLiveStreaming()
 									ro = round2(inst.Rotation),
 									zi = inst.ZIndex,
 								}
-								if inst:IsA("TextLabel") or inst:IsA("TextButton") then
+								if inst:IsA("CanvasGroup") then
+									p.gt = round3(inst.GroupTransparency)
+									p.gc = serializeColor(inst.GroupColor3)
+								end
+								if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then
 									p.text = inst.Text
 									p.tc = serializeColor(inst.TextColor3)
 									p.tt = round3(inst.TextTransparency)
