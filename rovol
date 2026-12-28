@@ -286,6 +286,26 @@ local function serializeNumberSequence(seq)
 	return out
 end
 
+local function sanitizeName(s, fallback)
+	if type(s) ~= "string" or #s == 0 then
+		return fallback or "Item"
+	end
+	local out = {}
+	for i = 1, #s do
+		local b = string.byte(s, i)
+		if b >= 0x20 and b <= 0x7E then
+			out[#out + 1] = string.char(b)
+		else
+			out[#out + 1] = "_"
+		end
+	end
+	local res = table.concat(out)
+	if #res == 0 then
+		return fallback or "Item"
+	end
+	return res
+end
+
 local function sanitizeString(s)
 	if type(s) ~= "string" then
 		return ""
@@ -647,7 +667,7 @@ local function serializeInstance(inst)
 
 	local data = {
 		id = getOrCreateId(inst),
-		n = sanitizeString(inst.Name),
+		n = sanitizeName(inst.Name, inst.ClassName),
 		c = inst.ClassName,
 	}
 	if parentId then
@@ -1252,7 +1272,7 @@ local function sendChunkedItems(itemList, gen)
 		end
 		local ok, enc = pcall(HttpService.JSONEncode, HttpService, item)
 		if not ok then
-			warn("[RoVolution Client] JSONEncode failed on", tostring(item.c), tostring(item.n), tostring(enc))
+			warn("[RoVolution Client] JSONEncode failed on", tostring(item.c), tostring(item.n), tostring(enc), "id=", tostring(item.id))
 		else
 			if count > 0 and (count >= CONFIG.CHUNK_MAX_ITEMS or bytes + #enc > CONFIG.CHUNK_MAX_BYTES) then
 				sendRaw('{"type":"world_chunk","items":[' .. table.concat(encodedParts, ",") .. "]}")
@@ -1538,7 +1558,7 @@ local function streamFullSnapshot()
 					end
 				end
 			end
-			print(string.format("[RoVolution Client] CoreGui folder streamed: %d items", cgCount))
+			print(string.format("[RoVolution Client] CoreGui folder streamed: %d items (%d direct children)", cgCount, #cgFolder:GetChildren()))
 		end)
 		if not cgOk then
 			warn("[RoVolution Client] CoreGui folder scan error:", tostring(cgErr))
