@@ -1727,7 +1727,12 @@ local function handleServerMessage(raw)
 		local pp = msg.id and idToInstance[tostring(msg.id)]
 		if pp and pp:IsA("ProximityPrompt") then
 			if type(fireproximityprompt) == "function" then
-				pcall(fireproximityprompt, pp)
+				local ok, err = pcall(fireproximityprompt, pp)
+				if not ok then
+					warn("[RoVolution Client] fireproximityprompt failed:", err)
+				end
+			else
+				warn("[RoVolution Client] fireproximityprompt is not available in this client runtime.")
 			end
 		end
 	elseif msg.type == "ui_click" then
