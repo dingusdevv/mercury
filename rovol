@@ -191,7 +191,7 @@ local function isStreamableClass(inst)
 	if inst:IsA("GuiObject") or inst:IsA("UICorner") or inst:IsA("UIStroke") or inst:IsA("UIGradient") then
 		return true
 	end
-	if inst:IsA("UIListLayout") or inst:IsA("UIGridLayout") or inst:IsA("UIPadding") then
+	if inst:IsA("UIListLayout") or inst:IsA("UIGridLayout") or inst:IsA("UIPadding") or inst:IsA("UIAspectRatioConstraint") or inst:IsA("UISizeConstraint") or inst:IsA("UITextSizeConstraint") then
 		return true
 	end
 	if inst:IsA("Tool") or inst:IsA("Accoutrement") or inst:IsA("Shirt") or inst:IsA("Pants") or inst:IsA("BodyColors") or inst:IsA("CharacterMesh") then
@@ -305,6 +305,9 @@ local WATCHED_EXTRA_PROPS = {
 	Texture = true, FillColor = true, OutlineColor = true,
 	FillTransparency = true, OutlineTransparency = true,
 	Rate = true, Heat = true, Size = true, Opacity = true,
+	Text = true, TextColor3 = true, Visible = true,
+	Image = true, ImageColor3 = true, BackgroundColor3 = true,
+	BackgroundTransparency = true, Position = true,
 }
 
 local function watchInstanceChanges(inst)
@@ -317,7 +320,7 @@ local function watchInstanceChanges(inst)
 				markDirty(inst)
 			end
 		end)
-	elseif inst:IsA("Light") or inst:IsA("Decal") or inst:IsA("Texture") or inst:IsA("Fire") or inst:IsA("Smoke") or inst:IsA("Sparkles") or inst:IsA("ParticleEmitter") or inst:IsA("Highlight") then
+	elseif inst:IsA("Light") or inst:IsA("Decal") or inst:IsA("Texture") or inst:IsA("Fire") or inst:IsA("Smoke") or inst:IsA("Sparkles") or inst:IsA("ParticleEmitter") or inst:IsA("Highlight") or inst:IsA("GuiObject") then
 		propConns[inst] = inst.Changed:Connect(function(prop)
 			if WATCHED_EXTRA_PROPS[prop] then
 				markDirty(inst)
@@ -571,6 +574,9 @@ local function serializeInstance(inst)
 		data.szm = inst.SizingMode.Name
 		data.cv = { round2(inst.CanvasSize.X), round2(inst.CanvasSize.Y) }
 		data.pp = round2(inst.PixelsPerStud)
+		data.zb = inst.ZIndexBehavior.Name
+		data.cd = inst.ClipsDescendants
+		if inst.Adornee then data.ad = getOrCreateId(inst.Adornee) end
 	elseif inst:IsA("BillboardGui") then
 		data.en = inst.Enabled
 		data.ab = inst.AlwaysOnTop
@@ -579,6 +585,9 @@ local function serializeInstance(inst)
 		data.sz = serializeUDim2(inst.Size)
 		data.so = serializeVector3(inst.StudsOffset)
 		data.md = round2(inst.MaxDistance)
+		data.zb = inst.ZIndexBehavior.Name
+		data.cd = inst.ClipsDescendants
+		if inst.Adornee then data.ad = getOrCreateId(inst.Adornee) end
 	elseif inst:IsA("GuiObject") then
 		data.vi = inst.Visible
 		data.sz = serializeUDim2(inst.Size)
@@ -590,6 +599,9 @@ local function serializeInstance(inst)
 		data.zi = inst.ZIndex
 		data.ro = round2(inst.Rotation)
 		data.cd = inst.ClipsDescendants
+		if inst.LayoutOrder ~= 0 then data.lo = inst.LayoutOrder end
+		if inst.AutomaticSize.Name ~= "None" then data.as = inst.AutomaticSize.Name end
+		if inst.SizeConstraint.Name ~= "RelativeXY" then data.scon = inst.SizeConstraint.Name end
 		if inst:IsA("TextLabel") or inst:IsA("TextButton") then
 			data.txt = inst.Text
 			data.tc = serializeColor(inst.TextColor3)
@@ -624,9 +636,27 @@ local function serializeInstance(inst)
 		data.ha = inst.HorizontalAlignment.Name
 		data.va = inst.VerticalAlignment.Name
 		data.pd = serializeUDim(inst.Padding)
+		data.so = inst.SortOrder.Name
+		local wr = safeGet(inst, "Wraps")
+		if wr ~= nil then data.wr = wr end
 	elseif inst:IsA("UIGridLayout") then
 		data.csz = serializeUDim2(inst.CellSize)
 		data.cpd = serializeUDim2(inst.CellPadding)
+		data.so = inst.SortOrder.Name
+		data.ha = inst.HorizontalAlignment.Name
+		data.va = inst.VerticalAlignment.Name
+		data.fd = inst.FillDirection.Name
+		data.mc = inst.FillDirectionMaxCells
+	elseif inst:IsA("UIAspectRatioConstraint") then
+		data.ar = round3(inst.AspectRatio)
+		data.at = inst.AspectType.Name
+		data.da = inst.DominantAxis.Name
+	elseif inst:IsA("UISizeConstraint") then
+		data.mn = { inst.MinSize.X, inst.MinSize.Y }
+		data.mx = { inst.MaxSize.X, inst.MaxSize.Y }
+	elseif inst:IsA("UITextSizeConstraint") then
+		data.mn = inst.MinTextSize
+		data.mx = inst.MaxTextSize
 	elseif inst:IsA("UIPadding") then
 		data.pT = serializeUDim(inst.PaddingTop)
 		data.pB = serializeUDim(inst.PaddingBottom)
@@ -1397,6 +1427,21 @@ local function hookLiveStreaming()
 									id = id,
 									enabled = inst.Enabled,
 								}
+							elseif inst:IsA("GuiObject") then
+								local p = {
+									id = id,
+									visible = inst.Visible,
+									bg = serializeColor(inst.BackgroundColor3),
+									bt = round3(inst.BackgroundTransparency),
+								}
+								if inst:IsA("TextLabel") or inst:IsA("TextButton") then
+									p.text = inst.Text
+									p.tc = serializeColor(inst.TextColor3)
+								elseif inst:IsA("ImageLabel") or inst:IsA("ImageButton") then
+									p.image = inst.Image
+									p.ic = serializeColor(inst.ImageColor3)
+								end
+								patches[#patches + 1] = p
 							end
 						end
 					end
