@@ -608,6 +608,9 @@ local function serializeInstance(inst)
 	elseif isUiTree then
 		data.root = "playergui"
 	end
+	if allowedCoreFolder and inst:IsDescendantOf(allowedCoreFolder) then
+		data.icf = true
+	end
 
 	if inst:IsA("BasePart") then
 		data.sz = serializeVector3(inst.Size)
@@ -1472,6 +1475,7 @@ local function streamFullSnapshot()
 				n = cgFolder.Name,
 				c = "Folder",
 				root = "playergui",
+				icfRoot = true,
 			}
 			local cgCount = 0
 			for _, desc in ipairs(cgFolder:GetDescendants()) do
@@ -1479,6 +1483,7 @@ local function streamFullSnapshot()
 				if isStreamableClass(desc) then
 					local s = serializeInstance(desc)
 					if s then
+						s.icf = true
 						uiItems[#uiItems + 1] = s
 						cgCount += 1
 					end
