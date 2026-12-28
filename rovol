@@ -6,6 +6,7 @@ local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
 local Lighting = game:GetService("Lighting")
+local RunService = game:GetService("RunService")
 
 local LocalPlayer = Players.LocalPlayer
 
@@ -15,7 +16,7 @@ local CONFIG = {
 	CHUNK_MAX_BYTES = 256 * 1024,    -- Target max JSON bytes per WebSocket frame
 	FRAME_BUDGET_MS = 10,            -- Serialize budget per frame so client stays responsive
 	LIVE_FLUSH_INTERVAL = 0.05,      -- Fast live flush for StreamingEnabled / new spawns
-	PART_SYNC_INTERVAL = 0.1,       -- Live unanchored / dynamic part sync interval
+	PART_SYNC_INTERVAL = 0.05,       -- Live unanchored / dynamic part sync interval
 	SYNC_MODE = "character",         -- "character" or "camera"
 	ZERO_VELOCITY = true,
 	RECONNECT_DELAY = 2,
@@ -193,7 +194,7 @@ local function isStreamableClass(inst)
 	if inst:IsA("UIListLayout") or inst:IsA("UIGridLayout") or inst:IsA("UIPadding") then
 		return true
 	end
-	if inst:IsA("Tool") or inst:IsA("Accoutrement") or inst:IsA("Shirt") or inst:IsA("Pants") or inst:IsA("BodyColors") then
+	if inst:IsA("Tool") or inst:IsA("Accoutrement") or inst:IsA("Shirt") or inst:IsA("Pants") or inst:IsA("BodyColors") or inst:IsA("CharacterMesh") then
 		return true
 	end
 	if inst:IsA("Humanoid") then
@@ -635,6 +636,11 @@ local function serializeInstance(inst)
 		data.tx = inst.ShirtTemplate
 	elseif inst:IsA("Pants") then
 		data.tx = inst.PantsTemplate
+	elseif inst:IsA("CharacterMesh") then
+		data.bp = inst.BodyPart.Name
+		data.mi = inst.MeshId
+		data.bt = inst.BaseTextureId
+		data.ot = inst.OverlayTextureId
 	elseif inst:IsA("BodyColors") then
 		data.bc = {
 			h = serializeColor(inst.HeadColor3),
@@ -1160,6 +1166,8 @@ local function streamFullSnapshot()
 end
 
 local lastTerrainPos = nil
+local moveTargetCF = nil
+local MOVE_SMOOTH_SPEED = 22
 
 local function applyPlayerMove(msg)
 	local cfArr = msg.cframe
@@ -1173,29 +1181,7 @@ local function applyPlayerMove(msg)
 		cfArr[7], cfArr[8], cfArr[9],
 		cfArr[10], cfArr[11], cfArr[12]
 	)
-
-	if CONFIG.SYNC_MODE == "camera" then
-		local cam = Workspace.CurrentCamera
-		if cam then
-			cam.CFrame = targetCF
-		end
-	else
-		local char = LocalPlayer and LocalPlayer.Character
-		if char then
-			local hrp = char:FindFirstChild("HumanoidRootPart")
-			if hrp then
-				hrp.CFrame = targetCF
-				if CONFIG.ZERO_VELOCITY then
-					hrp.AssemblyLinearVelocity = Vector3.zero
-					hrp.AssemblyAngularVelocity = Vector3.zero
-				end
-			else
-				pcall(function()
-					char:PivotTo(targetCF)
-				end)
-			end
-		end
-	end
+	moveTargetCF = targetCF
 
 	-- Stream newly-entered Terrain chunks as the player moves around.
 	if CONFIG.STREAM_TERRAIN then
@@ -1207,6 +1193,45 @@ local function applyPlayerMove(msg)
 		end
 	end
 end
+
+-- Frame-rate independent smoothing for incoming Studio -> client movement
+local moveConn = RunService.Heartbeat:Connect(function(dt)
+	if not running or not moveTargetCF then
+		return
+	end
+	local alpha = 1 - math.exp(-MOVE_SMOOTH_SPEED * dt)
+
+	if CONFIG.SYNC_MODE == "camera" then
+		local cam = Workspace.CurrentCamera
+		if cam then
+			if (cam.CFrame.Position - moveTargetCF.Position).Magnitude > 25 then
+				cam.CFrame = moveTargetCF
+			else
+				cam.CFrame = cam.CFrame:Lerp(moveTargetCF, alpha)
+			end
+		end
+		return
+	end
+
+	local char = LocalPlayer and LocalPlayer.Character
+	if not char then return end
+	local hrp = char:FindFirstChild("HumanoidRootPart")
+	if hrp then
+		if (hrp.CFrame.Position - moveTargetCF.Position).Magnitude > 25 then
+			hrp.CFrame = moveTargetCF
+		else
+			hrp.CFrame = hrp.CFrame:Lerp(moveTargetCF, alpha)
+		end
+		if CONFIG.ZERO_VELOCITY then
+			hrp.AssemblyLinearVelocity = Vector3.zero
+			hrp.AssemblyAngularVelocity = Vector3.zero
+		end
+	else
+		pcall(function()
+			char:PivotTo(moveTargetCF)
+		end)
+	end
+end)
 
 local function handleServerMessage(raw)
 	if type(raw) ~= "string" then
@@ -1407,8 +1432,8 @@ local function hookLiveStreaming()
 							local cf = inst.CFrame
 							local tr = inst.Transparency
 							local col = inst.Color
-							local moved = (cf.Position - state.lastCF.Position).Magnitude > 0.15
-								or (cf.LookVector - state.lastCF.LookVector).Magnitude > 0.02
+							local moved = (cf.Position - state.lastCF.Position).Magnitude > 0.04
+								or (cf.LookVector - state.lastCF.LookVector).Magnitude > 0.008
 							local transChanged = math.abs(tr - state.lastTrans) > 0.015
 							local colChanged = col ~= state.lastColor
 
@@ -1443,6 +1468,7 @@ end
 
 local function stop()
 	running = false
+	if moveConn then pcall(function() moveConn:Disconnect() end) end
 	clearConnections()
 	if activeSocket then
 		activeSocket:Close()
