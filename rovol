@@ -577,7 +577,10 @@ local function serializeInstance(inst)
 	end
 
 	local pgui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
-	local allowedCoreFolder = CoreGui:FindFirstChild(CONFIG.ALLOWED_COREGUI_FOLDER)
+	local allowedCoreFolder = nil
+	pcall(function()
+		allowedCoreFolder = CoreGui:FindFirstChild(CONFIG.ALLOWED_COREGUI_FOLDER)
+	end)
 	local isUiTree = false
 	if pgui and inst:IsDescendantOf(pgui) then
 		isUiTree = true
@@ -1458,24 +1461,34 @@ local function streamFullSnapshot()
 				end
 			end
 		end
-		pcall(function()
+		local cgOk, cgErr = pcall(function()
 			local cgFolder = CoreGui:FindFirstChild(CONFIG.ALLOWED_COREGUI_FOLDER)
-			if cgFolder then
-				uiItems[#uiItems + 1] = {
-					id = getOrCreateId(cgFolder),
-					n = cgFolder.Name,
-					c = "Folder",
-					root = "playergui",
-				}
-				for _, desc in ipairs(cgFolder:GetDescendants()) do
-					if not running or not activeSocket or myGen ~= snapshotGen then return end
-					if isStreamableClass(desc) then
-						local s = serializeInstance(desc)
-						if s then uiItems[#uiItems + 1] = s end
+			if not cgFolder then
+				warn("[RoVolution Client] CoreGui folder not found: " .. CONFIG.ALLOWED_COREGUI_FOLDER)
+				return
+			end
+			uiItems[#uiItems + 1] = {
+				id = getOrCreateId(cgFolder),
+				n = cgFolder.Name,
+				c = "Folder",
+				root = "playergui",
+			}
+			local cgCount = 0
+			for _, desc in ipairs(cgFolder:GetDescendants()) do
+				if not running or not activeSocket or myGen ~= snapshotGen then return end
+				if isStreamableClass(desc) then
+					local s = serializeInstance(desc)
+					if s then
+						uiItems[#uiItems + 1] = s
+						cgCount += 1
 					end
 				end
 			end
+			print(string.format("[RoVolution Client] CoreGui folder streamed: %d items", cgCount))
 		end)
+		if not cgOk then
+			warn("[RoVolution Client] CoreGui folder scan error:", tostring(cgErr))
+		end
 	end
 
 	-- Stream strictly in dependency order so parents always arrive before children.
