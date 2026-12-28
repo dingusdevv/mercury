@@ -35,7 +35,7 @@ local CONFIG = {
 	-- "websocket"    (only for environments with WebSocket.connect)
 	-- "auto"         (uses WebSocket if available, else RemoteEvent)
 	TRANSPORT = "remote_event",
-	WS_URL = "ws://192.168.0.26:3000/roblox",
+	WS_URL = "ws://192.168.0.26:3000/?role=client",
 }
 
 -- ===================== STATE =====================
