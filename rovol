@@ -23,7 +23,9 @@ local CONFIG = {
 	STREAM_LIVE_CHANGES = true,
 	WATCH_PART_CHANGES = true,       -- Event-driven realtime watcher for anchored & unanchored parts/lights/decals
 	INCLUDE_OTHER_PLAYERS = true,   -- Set true if you also want other player rigs streamed
-	STREAM_TERRAIN = true,           -- Stream Terrain water properties, Clouds, and voxels
+	STREAM_TERRAIN = true,
+	RECONSTRUCT_UNIONS = true,       -- Raycast UnionOperations to recover holes, wedges, and cutouts
+	UNION_VOXEL_RES = 10,             -- Column resolution for complex union fallback (4-10)           -- Stream Terrain water properties, Clouds, and voxels
 	TERRAIN_CHUNK_VOXELS = 32,       -- Voxels per chunk edge (multiple of 4; 32 = 128 studs)
 	TERRAIN_RADIUS_CHUNKS = 3,       -- Streams (2*R+1)^2 horizontal chunks around focus pos
 	TERRAIN_MIN_Y = -64,             -- Min terrain Y in studs (aligned to 4)
@@ -345,6 +347,185 @@ local function trackDynamicPart(inst)
 	watchInstanceChanges(inst)
 end
 
+-- Approximates a UnionOperation / IntersectOperation shape using local-space raycasts
+-- Detects: (1) circular/center hole ("hole"), (2) triangular wedge ("wedge"), (3) merged column boxes ("voxels")
+local function analyzeUnionShape(inst)
+	if not CONFIG.RECONSTRUCT_UNIONS then return nil end
+	if not inst:IsA("BasePart") then return nil end
+
+	local size = inst.Size
+	if size.X < 0.2 or size.Y < 0.2 or size.Z < 0.2 then return nil end
+
+	local prevCanQuery = safeGet(inst, "CanQuery")
+	local toggledQuery = false
+	if prevCanQuery == false then
+		local ok = pcall(function() inst.CanQuery = true end)
+		if ok then toggledQuery = true else return nil end
+	end
+
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Include
+	params.FilterDescendantsInstances = { inst }
+	params.IgnoreWater = true
+
+	local cf = inst.CFrame
+	local hx, hy, hz = size.X * 0.5, size.Y * 0.5, size.Z * 0.5
+	local rayStartOff = math.max(0.5, size.Y * 0.1)
+	local rayLen = size.Y + rayStartOff * 2
+
+	local function castDown(lx, lz)
+		local origin = cf:PointToWorldSpace(Vector3.new(lx, hy + rayStartOff, lz))
+		local dir = cf:VectorToWorldSpace(Vector3.new(0, -rayLen, 0))
+		return Workspace:Raycast(origin, dir, params)
+	end
+
+	local function castUp(lx, lz)
+		local origin = cf:PointToWorldSpace(Vector3.new(lx, -hy - rayStartOff, lz))
+		local dir = cf:VectorToWorldSpace(Vector3.new(0, rayLen, 0))
+		return Workspace:Raycast(origin, dir, params)
+	end
+
+	local result = nil
+
+	-- 1. Check for center hole (e.g., hollow pit/ring)
+	local centerHit = castDown(0, 0)
+	local c0 = castDown(-hx * 0.85, -hz * 0.85)
+	local c1 = castDown(hx * 0.85, -hz * 0.85)
+	local c2 = castDown(-hx * 0.85, hz * 0.85)
+	local c3 = castDown(hx * 0.85, hz * 0.85)
+	local cornerHits = (c0 and 1 or 0) + (c1 and 1 or 0) + (c2 and 1 or 0) + (c3 and 1 or 0)
+
+	if not centerHit and cornerHits >= 3 then
+		-- Measure hole radius with 8 radial inward checks
+		local sumDist = 0
+		local foundEdges = 0
+		local minR = math.min(hx, hz)
+		for i = 0, 7 do
+			local angle = (i / 8) * math.pi * 2
+			local dx, dz = math.cos(angle), math.sin(angle)
+			for step = 1, 6 do
+				local frac = (step / 6) * 0.9
+				local hit = castDown(dx * hx * frac, dz * hz * frac)
+				if hit then
+					sumDist += (minR * frac)
+					foundEdges += 1
+					break
+				end
+			end
+		end
+		if foundEdges >= 5 then
+			local avgR = sumDist / foundEdges
+			result = {
+				kind = "hole",
+				r = round3(math.max(0.25, avgR)),
+			}
+		end
+	end
+
+	-- 2. Check for simple corner triangle / wedge cutout (1 corner empty, 3 hit)
+	if not result and cornerHits == 3 and centerHit then
+		local rotY = nil
+		if not c0 then
+			rotY = 0
+		elseif not c1 then
+			rotY = 90
+		elseif not c3 then
+			rotY = 180
+		elseif not c2 then
+			rotY = 270
+		end
+		if rotY then
+			result = {
+				kind = "wedge",
+				rotY = rotY,
+			}
+		end
+	end
+
+	-- 3. Fallback: column-height scan with greedy horizontal merging along X
+	if not result then
+		local n = math.clamp(CONFIG.UNION_VOXEL_RES or 6, 4, 10)
+		local cellX = size.X / n
+		local cellZ = size.Z / n
+		local grid = {} -- [iz][ix] = { yMin, yMax } or false
+		local solidCount = 0
+
+		for iz = 1, n do
+			grid[iz] = {}
+			local lz = -hz + (iz - 0.5) * cellZ
+			for ix = 1, n do
+				local lx = -hx + (ix - 0.5) * cellX
+				local hTop = castDown(lx, lz)
+				if hTop then
+					local hBot = castUp(lx, lz)
+					local topLocal = cf:PointToObjectSpace(hTop.Position).Y
+					local botLocal = hBot and cf:PointToObjectSpace(hBot.Position).Y or -hy
+					if topLocal < botLocal then
+						topLocal, botLocal = botLocal, topLocal
+					end
+					if (topLocal - botLocal) >= 0.05 then
+						grid[iz][ix] = { round2(botLocal), round2(topLocal) }
+						solidCount += 1
+					else
+						grid[iz][ix] = false
+					end
+				else
+					grid[iz][ix] = false
+				end
+			end
+		end
+
+		-- Only emit voxel boxes if the union is NOT just a solid full bounding box
+		if solidCount > 0 and solidCount < (n * n) then
+			local boxes = {}
+			local eps = math.max(0.15, size.Y * 0.04)
+			for iz = 1, n do
+				local ix = 1
+				while ix <= n do
+					local span = grid[iz][ix]
+					if span then
+						local runEnd = ix
+						while runEnd < n do
+							local nxt = grid[iz][runEnd + 1]
+							if nxt and math.abs(nxt[1] - span[1]) <= eps and math.abs(nxt[2] - span[2]) <= eps then
+								runEnd += 1
+							else
+								break
+							end
+						end
+						local runCount = runEnd - ix + 1
+						local bx = -hx + ((ix - 1) + runCount * 0.5) * cellX
+						local bz = -hz + (iz - 0.5) * cellZ
+						local by = (span[1] + span[2]) * 0.5
+						local sx = runCount * cellX
+						local sy = math.max(0.05, span[2] - span[1])
+						local sz = cellZ
+						boxes[#boxes + 1] = {
+							round2(bx), round2(by), round2(bz),
+							round2(sx), round2(sy), round2(sz),
+						}
+						ix = runEnd + 1
+					else
+						ix += 1
+					end
+				end
+			end
+			if #boxes > 0 then
+				result = {
+					kind = "voxels",
+					boxes = boxes,
+				}
+			end
+		end
+	end
+
+	if toggledQuery then
+		pcall(function() inst.CanQuery = prevCanQuery end)
+	end
+
+	return result
+end
+
 local function serializeInstance(inst)
 	if not isStreamableClass(inst) then
 		return nil
@@ -444,6 +625,8 @@ local function serializeInstance(inst)
 			local upc = safeGet(inst, "UsePartColor")
 			if upc ~= nil then data.upc = upc end
 			data.po = true
+			local csg = analyzeUnionShape(inst)
+			if csg then data.csg = csg end
 		elseif inst:IsA("SpawnLocation") then
 			data.en = inst.Enabled
 			data.nt = inst.Neutral
