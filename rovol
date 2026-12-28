@@ -22,7 +22,7 @@ local Lighting = game:GetService("Lighting")
 local LocalPlayer = Players.LocalPlayer
 
 local CONFIG = {
-	WS_URL = "ws://127.0.0.1:3000/?role=executor",
+	WS_URL = "ws://192.168.0.26:3000/?role=executor",
 	CHUNK_SIZE = 40,          -- Instances per WebSocket message during snapshot
 	CHUNK_DELAY = 0.02,       -- Yield between chunks so the executor client never freezes
 	MAX_INSTANCES = 5000,     -- Safety limit for huge games
@@ -229,6 +229,8 @@ local function connectWebSocket(url, onMessage, onClose)
 				end)
 			end
 			return wrapper
+		else
+			warn("[RoVolution Executor] WebSocket.connect failed:", tostring(ws))
 		end
 	end
 
@@ -260,6 +262,8 @@ local function connectWebSocket(url, onMessage, onClose)
 			end)
 		end
 		return wrapper
+	else
+		warn("[RoVolution Executor] CreateWebStreamClient failed:", tostring(stream))
 	end
 
 	return nil
