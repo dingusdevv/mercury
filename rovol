@@ -15,12 +15,12 @@ local CONFIG = {
 	CHUNK_MAX_BYTES = 256 * 1024,    -- Target max JSON bytes per WebSocket frame
 	FRAME_BUDGET_MS = 10,            -- Serialize budget per frame so client stays responsive
 	LIVE_FLUSH_INTERVAL = 0.05,      -- Fast live flush for StreamingEnabled / new spawns
-	PART_SYNC_INTERVAL = 0.15,       -- Live unanchored / dynamic part sync interval
+	PART_SYNC_INTERVAL = 0.1,       -- Live unanchored / dynamic part sync interval
 	SYNC_MODE = "character",         -- "character" or "camera"
 	ZERO_VELOCITY = true,
 	RECONNECT_DELAY = 2,
 	STREAM_LIVE_CHANGES = true,
-	INCLUDE_OTHER_PLAYERS = false,   -- Set true if you also want other player rigs streamed
+	INCLUDE_OTHER_PLAYERS = true,   -- Set true if you also want other player rigs streamed
 	STREAM_TERRAIN = true,           -- Stream Terrain water properties, Clouds, and voxels
 	TERRAIN_CHUNK_VOXELS = 32,       -- Voxels per chunk edge (multiple of 4; 32 = 128 studs)
 	TERRAIN_RADIUS_CHUNKS = 3,       -- Streams (2*R+1)^2 horizontal chunks around focus pos
@@ -330,14 +330,26 @@ local function serializeInstance(inst)
 			end
 		elseif inst:IsA("MeshPart") then
 			local mid = safeGet(inst, "MeshId")
+			if (not mid or mid == "") then
+				local mc = safeGet(inst, "MeshContent")
+				if mc then
+					local uri = safeGet(mc, "Uri")
+					if type(uri) == "string" and uri ~= "" then mid = uri end
+				end
+			end
 			if mid and mid ~= "" then data.mi = mid end
 			local tid = safeGet(inst, "TextureID")
 			if tid and tid ~= "" then data.ti = tid end
+			local msz = safeGet(inst, "MeshSize")
+			if typeof(msz) == "Vector3" and msz.X > 0 and msz.Y > 0 and msz.Z > 0 then
+				data.ms = serializeVector3(msz)
+			end
 			local ds = safeGet(inst, "DoubleSided")
 			if ds == true then data.ds = true end
-		elseif inst:IsA("UnionOperation") then
+		elseif inst:IsA("PartOperation") or inst:IsA("UnionOperation") or inst:IsA("IntersectOperation") then
 			local upc = safeGet(inst, "UsePartColor")
 			if upc ~= nil then data.upc = upc end
+			data.po = true
 		elseif inst:IsA("SpawnLocation") then
 			data.en = inst.Enabled
 			data.nt = inst.Neutral
