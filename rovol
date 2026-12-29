@@ -1028,18 +1028,8 @@ local function serializeInstance(inst)
 		data.tr2 = round3(inst.OutlineTransparency)
 		data.dm = inst.DepthMode.Name
 	elseif inst:IsA("UIScale") then
-								patches[#patches + 1] = { id = id, scale = round3(inst.Scale) }
-							elseif inst:IsA("ProximityPrompt") then
-								patches[#patches + 1] = {
-									id = id,
-									enabled = inst.Enabled,
-									at = sanitizeString(inst.ActionText),
-									ot = sanitizeString(inst.ObjectText),
-									hd = round2(inst.HoldDuration),
-									md = round2(inst.MaxActivationDistance),
-									rl = inst.RequiresLineOfSight,
-								}
-							elseif inst:IsA("ScreenGui") then
+		data.sc = round3(inst.Scale)
+	elseif inst:IsA("ScreenGui") then
 		data.en = inst.Enabled
 		data.do_ = inst.DisplayOrder
 		data.ig = inst.IgnoreGuiInset
