@@ -1734,6 +1734,7 @@ local function streamFullSnapshot()
 
 	sendJson({ type = "world_snapshot_start", total = totalCount })
 	if LocalPlayer then
+		task.defer(sendToolSync)
 		sendJson({
 			type = "client_avatar",
 			userId = LocalPlayer.UserId,
@@ -1982,6 +1983,74 @@ if LocalPlayer then
 	end
 end
 
+-- Auto-sync client Tools (Backpack + equipped in Character) to Studio
+local toolSyncPending = false
+local toolById = {}
+
+local function sendToolSync()
+	if not running or not activeSocket or not LocalPlayer then return end
+	local list = {}
+	table.clear(toolById)
+	local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+	local char = LocalPlayer.Character
+	for _, container in ipairs({ bp, char }) do
+		if container then
+			for _, child in ipairs(container:GetChildren()) do
+				if child:IsA("Tool") then
+					local tid = tostring(getOrCreateId(child))
+					toolById[tid] = child
+					table.insert(list, {
+						id = tid,
+						name = sanitizeName(child.Name, "Tool"),
+						tex = child.TextureId or "",
+						tip = sanitizeString(child.ToolTip or ""),
+						reqHandle = child.RequiresHandle,
+						equipped = (container == char),
+					})
+				end
+			end
+		end
+	end
+	sendJson({ type = "tool_sync", tools = list })
+end
+
+local function scheduleToolSync()
+	if toolSyncPending then return end
+	toolSyncPending = true
+	task.delay(0.15, function()
+		toolSyncPending = false
+		sendToolSync()
+	end)
+end
+
+local function watchToolContainer(container)
+	if not container then return end
+	container.ChildAdded:Connect(function(c)
+		if c:IsA("Tool") then scheduleToolSync() end
+	end)
+	container.ChildRemoved:Connect(function(c)
+		if c:IsA("Tool") then scheduleToolSync() end
+	end)
+end
+
+if LocalPlayer then
+	local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+	if bp then watchToolContainer(bp) end
+	LocalPlayer.ChildAdded:Connect(function(c)
+		if c:IsA("Backpack") then
+			watchToolContainer(c)
+			scheduleToolSync()
+		end
+	end)
+	if LocalPlayer.Character then
+		watchToolContainer(LocalPlayer.Character)
+	end
+	LocalPlayer.CharacterAdded:Connect(function(char)
+		watchToolContainer(char)
+		scheduleToolSync()
+	end)
+end
+
 local function applyPlayerMove(msg)
 	local cfArr = msg.cframe
 	if type(cfArr) ~= "table" or #cfArr < 12 then
@@ -2103,6 +2172,55 @@ local function handleServerMessage(raw)
 			else
 				warn("[RoVolution Client] fireproximityprompt is not available in this client runtime.")
 			end
+		end
+	elseif msg.type == "tool_equip" then
+		local tool = msg.id and (toolById[tostring(msg.id)] or idToInstance[tostring(msg.id)])
+		local char = LocalPlayer and LocalPlayer.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if tool and tool:IsA("Tool") and hum and tool.Parent ~= char then
+			pcall(function() hum:EquipTool(tool) end)
+		end
+	elseif msg.type == "tool_unequip" then
+		local char = LocalPlayer and LocalPlayer.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if hum then
+			pcall(function() hum:UnequipTools() end)
+		end
+	elseif msg.type == "tool_aim" then
+		if type(msg.hit) == "table" and #msg.hit >= 3 then
+			local cam = Workspace.CurrentCamera
+			if cam then
+				local target = Vector3.new(msg.hit[1], msg.hit[2], msg.hit[3])
+				local origin = (type(msg.camPos) == "table" and #msg.camPos >= 3)
+					and Vector3.new(msg.camPos[1], msg.camPos[2], msg.camPos[3])
+					or cam.CFrame.Position
+				if (target - origin).Magnitude > 0.1 then
+					pcall(function() cam.CFrame = CFrame.lookAt(origin, target) end)
+				end
+			end
+		end
+	elseif msg.type == "tool_activate" then
+		local tool = msg.id and (toolById[tostring(msg.id)] or idToInstance[tostring(msg.id)])
+		local char = LocalPlayer and LocalPlayer.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if tool and tool:IsA("Tool") and hum then
+			if tool.Parent ~= char then
+				pcall(function() hum:EquipTool(tool) end)
+				task.wait(0.05)
+			end
+			if type(msg.hit) == "table" and #msg.hit >= 3 then
+				local cam = Workspace.CurrentCamera
+				if cam then
+					local target = Vector3.new(msg.hit[1], msg.hit[2], msg.hit[3])
+					local origin = (type(msg.camPos) == "table" and #msg.camPos >= 3)
+						and Vector3.new(msg.camPos[1], msg.camPos[2], msg.camPos[3])
+						or cam.CFrame.Position
+					if (target - origin).Magnitude > 0.1 then
+						pcall(function() cam.CFrame = CFrame.lookAt(origin, target) end)
+					end
+				end
+			end
+			pcall(function() tool:Activate() end)
 		end
 	elseif msg.type == "ui_click" then
 		local btn = msg.id and idToInstance[tostring(msg.id)]
