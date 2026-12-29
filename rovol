@@ -639,6 +639,7 @@ local WATCHED_EXTRA_PROPS = {
 	PlaceholderText = true, PlaceholderColor3 = true,
 	ActionText = true, ObjectText = true, HoldDuration = true,
 	MaxActivationDistance = true, RequiresLineOfSight = true,
+	Health = true, MaxHealth = true,
 }
 
 local function watchInstanceChanges(inst)
@@ -651,7 +652,7 @@ local function watchInstanceChanges(inst)
 				markDirty(inst)
 			end
 		end)
-	elseif inst:IsA("Light") or inst:IsA("Decal") or inst:IsA("Texture") or inst:IsA("Fire") or inst:IsA("Smoke") or inst:IsA("Sparkles") or inst:IsA("ParticleEmitter") or inst:IsA("Highlight") or inst:IsA("GuiObject") or inst:IsA("LayerCollector") or inst:IsA("UIScale") or inst:IsA("ProximityPrompt") then
+	elseif inst:IsA("Light") or inst:IsA("Decal") or inst:IsA("Texture") or inst:IsA("Fire") or inst:IsA("Smoke") or inst:IsA("Sparkles") or inst:IsA("ParticleEmitter") or inst:IsA("Highlight") or inst:IsA("GuiObject") or inst:IsA("LayerCollector") or inst:IsA("UIScale") or inst:IsA("ProximityPrompt") or inst:IsA("Humanoid") then
 		propConns[inst] = inst.Changed:Connect(function(prop)
 			if WATCHED_EXTRA_PROPS[prop] then
 				markDirty(inst)
@@ -1421,6 +1422,9 @@ local function serializeInstance(inst)
 	elseif inst:IsA("Humanoid") then
 		data.dn = inst.DisplayName
 		data.rt = inst.RigType.Name
+		data.mh = round2(inst.MaxHealth)
+		data.hp = round2(inst.Health)
+		watchInstanceChanges(inst)
 	elseif inst:IsA("ProximityPrompt") then
 		data.en = inst.Enabled
 		data.at = sanitizeString(inst.ActionText)
@@ -2066,6 +2070,10 @@ local function streamFullSnapshot()
 			name = LocalPlayer.Name,
 			displayName = LocalPlayer.DisplayName,
 		})
+		if LocalPlayer.Character then
+			local h = LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+			if h then sendLocalHealth(h) end
+		end
 	end
 	local okWp, wsProps = pcall(serializeWorkspaceProps)
 	if not okWp then wsProps = nil end
@@ -2707,6 +2715,7 @@ local function handleServerMessage(raw)
 end
 
 local function clearConnections()
+	clearLocalHealthConns()
 	for _, conn in ipairs(connections) do
 		pcall(function()
 			conn:Disconnect()
@@ -2717,7 +2726,65 @@ local function clearConnections()
 	clearDirtyQueue()
 end
 
+local function sendLocalHealth(hum)
+	if not activeSocket or not hum or not hum.Parent then return end
+	sendJson({
+		type = "update_batch",
+		items = {
+			{
+				id = "__local_player_health__",
+				maxHealth = round2(hum.MaxHealth),
+				health = round2(hum.Health),
+			},
+		},
+	})
+end
+
+local localHealthConns = {}
+local function clearLocalHealthConns()
+	for _, c in ipairs(localHealthConns) do
+		pcall(function() c:Disconnect() end)
+	end
+	table.clear(localHealthConns)
+end
+
+local function hookLocalHealth(char)
+	clearLocalHealthConns()
+	if not char then return end
+	local function attachHum(hum)
+		if not hum or not hum:IsA("Humanoid") then return end
+		sendLocalHealth(hum)
+		table.insert(localHealthConns, hum.HealthChanged:Connect(function()
+			sendLocalHealth(hum)
+		end))
+		local okSig, sig = pcall(function() return hum:GetPropertyChangedSignal("MaxHealth") end)
+		if okSig and sig then
+			table.insert(localHealthConns, sig:Connect(function()
+				sendLocalHealth(hum)
+			end))
+		end
+	end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if hum then
+		attachHum(hum)
+	else
+		table.insert(localHealthConns, char.ChildAdded:Connect(function(ch)
+			if ch:IsA("Humanoid") then
+				attachHum(ch)
+			end
+		end))
+	end
+end
+
 local function hookLiveStreaming()
+	if LocalPlayer then
+		if LocalPlayer.Character then
+			hookLocalHealth(LocalPlayer.Character)
+		end
+		table.insert(connections, LocalPlayer.CharacterAdded:Connect(function(char)
+			hookLocalHealth(char)
+		end))
+	end
 	for _, wprop in ipairs({ "Gravity", "FallenPartsDestroyHeight", "AirDensity", "GlobalWind" }) do
 		local okSig, sig = pcall(function() return Workspace:GetPropertyChangedSignal(wprop) end)
 		if okSig and sig then
@@ -2952,6 +3019,12 @@ local function hookLiveStreaming()
 									p.it = round3(inst.ImageTransparency)
 								end
 								patches[#patches + 1] = p
+							elseif inst:IsA("Humanoid") then
+								patches[#patches + 1] = {
+									id = id,
+									maxHealth = round2(inst.MaxHealth),
+									health = round2(inst.Health),
+								}
 							end
 						end
 					end
