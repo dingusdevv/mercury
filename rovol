@@ -58,6 +58,130 @@ local dirtyTail = 0
 local dirtySet = {}
 local sentTerrainKeys = {}
 local syncedBodyMovers = {}
+local spinActive = false
+local spinMover = nil
+local spinDiedConn = nil
+local spinNoclipConn = nil
+local spinOrigCanCollide = {}
+local spinOrigPhysProps = {}
+local spinOrigMassless = {}
+
+local function isExcludedPlayerGui(inst, pgui)
+	local cur = inst
+	while cur and cur ~= pgui do
+		if cur.Name == "RoVolutionHUD" or cur.Name == "ProximityPrompts" then
+			return true
+		end
+		cur = cur.Parent
+	end
+	return false
+end
+
+local function stopClientSpin()
+	spinActive = false
+	if spinDiedConn then
+		pcall(function() spinDiedConn:Disconnect() end)
+		spinDiedConn = nil
+	end
+	if spinNoclipConn then
+		pcall(function() spinNoclipConn:Disconnect() end)
+		spinNoclipConn = nil
+	end
+	if spinMover then
+		pcall(function() spinMover:Destroy() end)
+		spinMover = nil
+	end
+	for part, orig in pairs(spinOrigCanCollide) do
+		if part and part.Parent then
+			pcall(function() part.CanCollide = orig end)
+		end
+	end
+	table.clear(spinOrigCanCollide)
+	for part, orig in pairs(spinOrigPhysProps) do
+		if part and part.Parent then
+			pcall(function()
+				part.CustomPhysicalProperties = (orig == false) and nil or orig
+			end)
+		end
+	end
+	table.clear(spinOrigPhysProps)
+	for part, orig in pairs(spinOrigMassless) do
+		if part and part.Parent then
+			pcall(function() part.Massless = orig end)
+		end
+	end
+	table.clear(spinOrigMassless)
+end
+
+local function startClientSpin()
+	local char = LocalPlayer and LocalPlayer.Character
+	if not char then return end
+	stopClientSpin()
+
+	for _, child in next, char:GetDescendants() do
+		if child:IsA("BasePart") then
+			if spinOrigPhysProps[child] == nil then
+				spinOrigPhysProps[child] = child.CustomPhysicalProperties or false
+			end
+			child.CustomPhysicalProperties = PhysicalProperties.new(100, 0.3, 0.5)
+			if spinOrigCanCollide[child] == nil then
+				spinOrigCanCollide[child] = child.CanCollide
+			end
+			child.CanCollide = false
+		end
+	end
+
+	spinNoclipConn = RunService.Stepped:Connect(function()
+		if not spinActive or not char.Parent then return end
+		for _, child in next, char:GetDescendants() do
+			if child:IsA("BasePart") and child.CanCollide then
+				child.CanCollide = false
+			end
+		end
+	end)
+
+	spinActive = true
+	task.spawn(function()
+		task.wait(0.1)
+		if not spinActive or not char.Parent then return end
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		local root = char:FindFirstChild("HumanoidRootPart") or (hum and hum.RootPart) or char.PrimaryPart
+		if not root then return end
+
+		local bambam = Instance.new("BodyAngularVelocity")
+		bambam.Name = HttpService:GenerateGUID(false)
+		bambam.Parent = root
+		bambam.AngularVelocity = Vector3.new(0, 99999, 0)
+		bambam.MaxTorque = Vector3.new(0, math.huge, 0)
+		bambam.P = math.huge
+		spinMover = bambam
+
+		for _, v in next, char:GetChildren() do
+			if v:IsA("BasePart") then
+				if spinOrigMassless[v] == nil then
+					spinOrigMassless[v] = v.Massless
+				end
+				v.Massless = true
+				v.Velocity = Vector3.zero
+			end
+		end
+
+		if hum then
+			spinDiedConn = hum.Died:Connect(function()
+				stopClientSpin()
+			end)
+		end
+
+		repeat
+			if not bambam.Parent then break end
+			bambam.AngularVelocity = Vector3.new(0, 99999, 0)
+			task.wait(0.2)
+			if not spinActive or not bambam.Parent then break end
+			bambam.AngularVelocity = Vector3.new(0, 0, 0)
+			task.wait(0.1)
+		until not spinActive
+	end)
+end
 local sendToolSync
 local terrainChunkHashes = {}
 
@@ -1737,7 +1861,7 @@ local function streamFullSnapshot()
 		if pgui then
 			for _, desc in ipairs(pgui:GetDescendants()) do
 				if not running or not activeSocket or myGen ~= snapshotGen then return end
-				if desc.Name ~= "RoVolutionHUD" and isStreamableClass(desc) then
+				if not isExcludedPlayerGui(desc, pgui) and isStreamableClass(desc) then
 					local okS, s = pcall(serializeInstance, desc)
 					if okS and s then uiItems[#uiItems + 1] = s end
 				end
@@ -2051,7 +2175,7 @@ local moveConn = RunService.Heartbeat:Connect(function(dt)
 
 	local char = LocalPlayer and LocalPlayer.Character
 	if not char then return end
-	local hasAngularMover = false
+	local hasAngularMover = spinActive
 	local hasLinearMover = false
 	if syncedBodyMovers then
 		for id, mover in pairs(syncedBodyMovers) do
@@ -2110,7 +2234,13 @@ local function handleServerMessage(raw)
 		return
 	end
 
-	if msg.type == "player_move" then
+	if msg.type == "spin" then
+		if msg.enabled then
+			startClientSpin()
+		else
+			stopClientSpin()
+		end
+	elseif msg.type == "player_move" then
 		applyPlayerMove(msg)
 	elseif msg.type == "request_snapshot" then
 		task.spawn(function() local ok, err = pcall(streamFullSnapshot) if not ok then warn("[RoVolution Client] Snapshot failed:", tostring(err)) end end)
@@ -2359,7 +2489,7 @@ local function hookLiveStreaming()
 		local function hookUiRoot(root)
 			table.insert(connections, root.DescendantAdded:Connect(function(inst)
 				if not running or not activeSocket then return end
-				if inst.Name == "RoVolutionHUD" then return end
+				if isExcludedPlayerGui(inst, root) then return end
 				if isStreamableClass(inst) then
 					queueAdd(inst)
 				end
@@ -2639,6 +2769,7 @@ end
 
 local function stop()
 	running = false
+	stopClientSpin()
 	if moveConn then pcall(function() moveConn:Disconnect() end) end
 	for id, mover in pairs(syncedBodyMovers) do
 		pcall(function() mover:Destroy() end)
