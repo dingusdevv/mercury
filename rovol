@@ -614,6 +614,46 @@ local function analyzeUnionShape(inst)
 		end
 	end
 
+	if not result and axis == "Y" and cornerHits == 0 and centerHit and math.abs(hx - hz) < 1 then
+		local floorY = cf:PointToObjectSpace(centerHit.Position).Y
+		local diamond = floorY < hy - 1
+		for _, sx in ipairs({ -1, 1 }) do
+			for _, sz in ipairs({ -1, 1 }) do
+				if not castDown(sx * 0.45 * hx, sz * 0.45 * hz) or castDown(sx * 0.56 * hx, sz * 0.56 * hz) then
+					diamond = false
+				end
+			end
+		end
+
+		if diamond then
+			local y = (floorY + hy) / 2
+			local cx, cz = 0, 0
+			local function dist(dx, dz)
+				local hit = Workspace:Raycast(cf:PointToWorldSpace(Vector3.new(cx, y, cz)),
+					cf:VectorToWorldSpace(Vector3.new(dx, 0, dz) * hx * 2), params)
+				return hit and hit.Distance
+			end
+			for _ = 1, 4 do
+				local a, b = dist(1, 0), dist(-1, 0)
+				if a and b then cx += (a - b) / 2 end
+				local c, d = dist(0, 1), dist(0, -1)
+				if c and d then cz += (c - d) / 2 end
+			end
+			local sum, count, lo, hi = 0, 0, math.huge, 0
+			for i = 0, 7 do
+				local r = dist(math.cos(i * math.pi / 4), math.sin(i * math.pi / 4))
+				if r then
+					sum, count = sum + r, count + 1
+					lo, hi = math.min(lo, r), math.max(hi, r)
+				end
+			end
+			print("recess test", inst.Name, count, lo, hi, floorY)
+			if count == 8 and hi / lo <= 1.15 then
+				result = { kind = "recess", r = round3(sum / 8), x = round3(cx), z = round3(cz), floor = round3(floorY) }
+			end
+		end
+	end
+
 	-- 2. Check for simple corner triangle / wedge cutout (1 corner empty, 3 hit)
 	if not result and cornerHits == 3 and centerHit then
 		local su, sv
