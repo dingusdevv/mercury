@@ -16,8 +16,8 @@ local CONFIG = {
 	CHUNK_MAX_ITEMS = 400,           -- Max instances per WebSocket frame
 	CHUNK_MAX_BYTES = 256 * 1024,    -- Target max JSON bytes per WebSocket frame
 	FRAME_BUDGET_MS = 10,            -- Serialize budget per frame so client stays responsive
-	LIVE_FLUSH_INTERVAL = 0.05,      -- Fast live flush for StreamingEnabled / new spawns
-	PART_SYNC_INTERVAL = 1 / 60,       -- Live unanchored / dynamic part sync interval
+	LIVE_FLUSH_INTERVAL = 0.1,      -- Fast live flush for StreamingEnabled / new spawns
+	PART_SYNC_INTERVAL = 1 / 20,       -- Live unanchored / dynamic part sync interval
 	SYNC_MODE = "character",         -- "character" or "camera"
 	ZERO_VELOCITY = true,
 	RECONNECT_DELAY = 2,
@@ -34,7 +34,7 @@ local CONFIG = {
 	TERRAIN_MIN_Y = -64,             -- Min terrain Y in studs (aligned to 4)
 	TERRAIN_MAX_Y = 256,             -- Max terrain Y in studs (aligned to 4)
 	TERRAIN_LIVE_SYNC = true,        -- Re-scan terrain chunks for rising water / live terrain edits
-	TERRAIN_LIVE_INTERVAL = 0.5,     -- Seconds between live terrain update passes
+	TERRAIN_LIVE_INTERVAL = 2.0,     -- Seconds between live terrain update passes
 }
 
 local running = true
@@ -1632,10 +1632,15 @@ local function streamTerrainAround(pos, gen)
 	end
 end
 
--- Live terrain updater: detects rising water, digging, and terrain changes without resync
+-- Live terrain updater: lightweight round-robin (1 chunk per tick) so FPS stays high
 task.spawn(function()
+	local offsets = {
+		{0, 0}, {1, 0}, {-1, 0}, {0, 1}, {0, -1},
+		{1, 1}, {1, -1}, {-1, 1}, {-1, -1},
+	}
+	local idx = 1
 	while true do
-		task.wait(CONFIG.TERRAIN_LIVE_INTERVAL or 0.5)
+		task.wait(0.35)
 		if running and activeSocket and CONFIG.STREAM_TERRAIN and CONFIG.TERRAIN_LIVE_SYNC then
 			local char = LocalPlayer.Character
 			local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -1644,17 +1649,9 @@ task.spawn(function()
 				local chunkStuds = CONFIG.TERRAIN_CHUNK_VOXELS * 4
 				local cx0 = math.floor(pos.X / chunkStuds)
 				local cz0 = math.floor(pos.Z / chunkStuds)
-				local lr = math.min(2, CONFIG.TERRAIN_RADIUS_CHUNKS or 2)
-				local myGen = snapshotGen
-				for dx = -lr, lr do
-					for dz = -lr, lr do
-						if not running or not activeSocket or myGen ~= snapshotGen then
-							break
-						end
-						streamTerrainChunk(cx0 + dx, cz0 + dz, myGen, true)
-						task.wait()
-					end
-				end
+				local off = offsets[idx]
+				idx = (idx % #offsets) + 1
+				streamTerrainChunk(cx0 + off[1], cz0 + off[2], snapshotGen, true)
 			end
 		end
 	end
@@ -1819,42 +1816,18 @@ end
 
 local lastTerrainPos = nil
 local moveTargetCF = nil
-local MOVE_SMOOTH_SPEED = 45
+local MOVE_SMOOTH_SPEED = 35
 
-local syncedAnimTracks = {}      -- AnimationId -> AnimationTrack
-local activeSyncedAnimIds = {}   -- AnimationId -> true
-local fallbackAnimTracks = {}    -- "walk" | "run" | "jump" | "fall" -> AnimationTrack
-local usingExplicitAnims = false
-local lastFallbackKey = nil
-local lastSyncedState = nil
-local lastSyncedSpeed = 0
+local animTracksByKey = {}    -- "walk" | "run" | "jump" | "fall" | "climb" | "swim" -> AnimationTrack
+local activeAnimKey = nil
+local lastMoveMsgClock = 0
 
 local function clearSyncedAnims()
-	for _, tr in pairs(syncedAnimTracks) do
-		pcall(function() tr:Stop(0.1) tr:Destroy() end)
+	for _, tr in pairs(animTracksByKey) do
+		pcall(function() tr:Stop(0.12) tr:Destroy() end)
 	end
-	for _, tr in pairs(fallbackAnimTracks) do
-		pcall(function() tr:Stop(0.1) tr:Destroy() end)
-	end
-	table.clear(syncedAnimTracks)
-	table.clear(activeSyncedAnimIds)
-	table.clear(fallbackAnimTracks)
-	usingExplicitAnims = false
-	lastFallbackKey = nil
-end
-
-local function getOrLoadTrack(animator, animId, cache)
-	local tr = cache[animId]
-	if tr then return tr end
-	local anim = Instance.new("Animation")
-	anim.AnimationId = animId
-	local ok, loaded = pcall(function() return animator:LoadAnimation(anim) end)
-	anim:Destroy()
-	if ok and loaded then
-		cache[animId] = loaded
-		return loaded
-	end
-	return nil
+	table.clear(animTracksByKey)
+	activeAnimKey = nil
 end
 
 local function getAnimateId(char, folderName, childName)
@@ -1867,120 +1840,94 @@ local function getAnimateId(char, folderName, childName)
 	return nil
 end
 
-local function applySyncedAnimations(msg)
+local function setAnimState(desiredKey, desiredSpeed)
 	local char = LocalPlayer and LocalPlayer.Character
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
 	local animator = hum and hum:FindFirstChildOfClass("Animator")
 	if not animator then return end
 
-	-- If server sends an explicit anims list (even empty {}), own all tracks exclusively
-	if type(msg.anims) == "table" then
-		usingExplicitAnims = true
-		for _, tr in pairs(fallbackAnimTracks) do
-			if tr.IsPlaying then pcall(function() tr:Stop(0.15) end) end
+	if desiredKey ~= activeAnimKey then
+		if activeAnimKey and animTracksByKey[activeAnimKey] then
+			pcall(function() animTracksByKey[activeAnimKey]:Stop(0.15) end)
 		end
-		lastFallbackKey = nil
-
-		local seen = {}
-		for _, a in ipairs(msg.anims) do
-			if type(a) == "table" and type(a.id) == "string" and a.id ~= "" then
-				seen[a.id] = true
-				local tr = getOrLoadTrack(animator, a.id, syncedAnimTracks)
-				if tr then
-					local sp = a.sp or 1
-					local w = a.w or 1
-					if not tr.IsPlaying then
-						pcall(function() tr:Play(0.15, w, sp) end)
-					else
-						pcall(function()
-							if math.abs(tr.Speed - sp) > 0.05 then
-								tr:AdjustSpeed(sp)
-							end
-							if math.abs(tr.WeightCurrent - w) > 0.05 then
-								tr:AdjustWeight(w, 0.12)
-							end
-						end)
+		activeAnimKey = desiredKey
+		if desiredKey then
+			local tr = animTracksByKey[desiredKey]
+			if not tr then
+				local aid = nil
+				if desiredKey == "run" then
+					aid = getAnimateId(char, "run", "RunAnim") or getAnimateId(char, "walk", "WalkAnim")
+				elseif desiredKey == "walk" then
+					aid = getAnimateId(char, "walk", "WalkAnim")
+				elseif desiredKey == "jump" then
+					aid = getAnimateId(char, "jump", "JumpAnim")
+				elseif desiredKey == "fall" then
+					aid = getAnimateId(char, "fall", "FallAnim")
+				elseif desiredKey == "climb" then
+					aid = getAnimateId(char, "climb", "ClimbAnim")
+				elseif desiredKey == "swim" then
+					aid = getAnimateId(char, "swim", "Swim")
+				end
+				if aid then
+					local anim = Instance.new("Animation")
+					anim.AnimationId = aid
+					local ok, loaded = pcall(function() return animator:LoadAnimation(anim) end)
+					anim:Destroy()
+					if ok and loaded then
+						loaded.Priority = Enum.AnimationPriority.Movement
+						loaded.Looped = (desiredKey ~= "jump")
+						animTracksByKey[desiredKey] = loaded
+						tr = loaded
 					end
 				end
 			end
-		end
-		for aid in pairs(activeSyncedAnimIds) do
-			if not seen[aid] then
-				local tr = syncedAnimTracks[aid]
-				if tr and tr.IsPlaying then
-					pcall(function() tr:Stop(0.15) end)
-				end
-			end
-		end
-		activeSyncedAnimIds = seen
-		return
-	end
-
-	-- Never run fallback on top of explicit Studio animation tracks!
-	if usingExplicitAnims then
-		return
-	end
-
-	-- Fallback: infer walk/run/jump/fall from Studio speed & HumanoidState with hysteresis
-	local state = msg.state or lastSyncedState or "Running"
-	local spd = msg.spd or lastSyncedSpeed or 0
-	lastSyncedState = state
-	lastSyncedSpeed = spd
-
-	local desiredKey = nil
-	local desiredSpeed = 1
-	if state == "Jumping" then
-		desiredKey = "jump"
-	elseif state == "Freefall" then
-		desiredKey = "fall"
-	elseif (lastFallbackKey == "walk" or lastFallbackKey == "run") and spd > 0.8 or spd > 1.5 then
-		if spd > 14 then
-			desiredKey = "run"
-			desiredSpeed = math.clamp(spd / 16, 0.6, 2.2)
-		else
-			desiredKey = "walk"
-			desiredSpeed = math.clamp(spd / 10, 0.5, 1.8)
-		end
-	end
-
-	if desiredKey ~= lastFallbackKey then
-		for k, tr in pairs(fallbackAnimTracks) do
-			if k ~= desiredKey and tr.IsPlaying then
-				pcall(function() tr:Stop(0.15) end)
-			end
-		end
-		lastFallbackKey = desiredKey
-	end
-
-	if desiredKey then
-		local tr = fallbackAnimTracks[desiredKey]
-		if not tr then
-			local aid = nil
-			if desiredKey == "run" then
-				aid = getAnimateId(char, "run", "RunAnim") or getAnimateId(char, "walk", "WalkAnim")
-			elseif desiredKey == "walk" then
-				aid = getAnimateId(char, "walk", "WalkAnim")
-			elseif desiredKey == "jump" then
-				aid = getAnimateId(char, "jump", "JumpAnim")
-			elseif desiredKey == "fall" then
-				aid = getAnimateId(char, "fall", "FallAnim")
-			end
-			if aid then
-				tr = getOrLoadTrack(animator, aid, syncedAnimTracks)
-				if tr then
-					fallbackAnimTracks[desiredKey] = tr
-				end
-			end
-		end
-		if tr then
-			if not tr.IsPlaying then
+			if tr then
 				pcall(function() tr:Play(0.15, 1, desiredSpeed) end)
-			elseif math.abs(tr.Speed - desiredSpeed) > 0.08 then
-				pcall(function() tr:AdjustSpeed(desiredSpeed) end)
 			end
+		end
+	elseif desiredKey and animTracksByKey[desiredKey] then
+		local tr = animTracksByKey[desiredKey]
+		if tr.IsPlaying and math.abs(tr.Speed - desiredSpeed) > 0.12 then
+			pcall(function() tr:AdjustSpeed(desiredSpeed) end)
 		end
 	end
 end
+
+local function applySyncedAnimations(msg)
+	lastMoveMsgClock = os.clock()
+	local state = msg.state or "Running"
+	local spd = msg.spd or 0
+
+	if state == "Jumping" then
+		setAnimState("jump", 1)
+	elseif state == "Freefall" then
+		setAnimState("fall", 1)
+	elseif state == "Climbing" then
+		setAnimState("climb", math.clamp(spd / 10, 0.5, 1.5))
+	elseif state == "Swimming" then
+		setAnimState("swim", math.clamp(spd / 10, 0.5, 1.5))
+	elseif (activeAnimKey == "walk" or activeAnimKey == "run") and spd > 0.8 or spd > 1.8 then
+		if spd > 14 then
+			setAnimState("run", math.clamp(spd / 16, 0.7, 2.0))
+		else
+			setAnimState("walk", math.clamp(spd / 10, 0.6, 1.6))
+		end
+	else
+		setAnimState(nil, 1)
+	end
+end
+
+-- Auto-stop walk/run if Studio stops sending moving packets for > 0.18s
+task.spawn(function()
+	while true do
+		task.wait(0.1)
+		if activeAnimKey == "walk" or activeAnimKey == "run" then
+			if (os.clock() - lastMoveMsgClock) > 0.18 then
+				setAnimState(nil, 1)
+			end
+		end
+	end
+end)
 
 local avatarSyncPending = false
 local function scheduleAvatarSync()
