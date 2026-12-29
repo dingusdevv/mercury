@@ -59,6 +59,7 @@ local dirtyHead = 1
 local dirtyTail = 0
 local dirtySet = {}
 local sentTerrainKeys = {}
+local sendToolSync
 local terrainChunkHashes = {}
 
 local function markDirty(inst)
@@ -1987,7 +1988,7 @@ end
 local toolSyncPending = false
 local toolById = {}
 
-local function sendToolSync()
+sendToolSync = function()
 	if not running or not activeSocket or not LocalPlayer then return end
 	local list = {}
 	table.clear(toolById)
