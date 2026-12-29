@@ -17,7 +17,7 @@ local CONFIG = {
 	CHUNK_MAX_BYTES = 256 * 1024,    -- Target max JSON bytes per WebSocket frame
 	FRAME_BUDGET_MS = 10,            -- Serialize budget per frame so client stays responsive
 	LIVE_FLUSH_INTERVAL = 0.05,      -- Fast live flush for StreamingEnabled / new spawns
-	PART_SYNC_INTERVAL = 1 / 240,       -- Live unanchored / dynamic part sync interval
+	PART_SYNC_INTERVAL = 1 / 60,       -- Live unanchored / dynamic part sync interval
 	SYNC_MODE = "character",         -- "character" or "camera"
 	ZERO_VELOCITY = true,
 	RECONNECT_DELAY = 2,
@@ -733,10 +733,10 @@ local function analyzeUnionShape(inst)
 		local cx = result.x or (result.off and result.off[1]) or 0
 		local cz = result.z or (result.off and result.off[3]) or 0
 		local r, floorY = result.r, result.floor or -hy
-		local rise = math.max(2, (hy - floorY) / 16)
+		local rise = math.max(2, (hy - floorY) / 10)
 		local found = {}
 
-		for i = 0, 359 do
+		for i = 0, 358, 2 do
 			local a = math.rad(i)
 			local dir = cf:VectorToWorldSpace(Vector3.new(math.cos(a), 0, math.sin(a)) * math.max(hx, hz) * 2)
 			for y = floorY + rise / 2, hy, rise do
@@ -1819,7 +1819,202 @@ end
 
 local lastTerrainPos = nil
 local moveTargetCF = nil
-local MOVE_SMOOTH_SPEED = 22
+local MOVE_SMOOTH_SPEED = 45
+
+local syncedAnimTracks = {}      -- AnimationId -> AnimationTrack
+local activeSyncedAnimIds = {}   -- AnimationId -> true
+local fallbackAnimTracks = {}    -- "walk" | "run" | "jump" | "fall" -> AnimationTrack
+local lastSyncedState = nil
+local lastSyncedSpeed = 0
+
+local function clearSyncedAnims()
+	for _, tr in pairs(syncedAnimTracks) do
+		pcall(function() tr:Stop(0.1) tr:Destroy() end)
+	end
+	for _, tr in pairs(fallbackAnimTracks) do
+		pcall(function() tr:Stop(0.1) tr:Destroy() end)
+	end
+	table.clear(syncedAnimTracks)
+	table.clear(activeSyncedAnimIds)
+	table.clear(fallbackAnimTracks)
+end
+
+local function getOrLoadTrack(animator, animId, cache)
+	local tr = cache[animId]
+	if tr then return tr end
+	local anim = Instance.new("Animation")
+	anim.AnimationId = animId
+	local ok, loaded = pcall(function() return animator:LoadAnimation(anim) end)
+	anim:Destroy()
+	if ok and loaded then
+		cache[animId] = loaded
+		return loaded
+	end
+	return nil
+end
+
+local function getAnimateId(char, folderName, childName)
+	local animate = char:FindFirstChild("Animate")
+	local folder = animate and animate:FindFirstChild(folderName)
+	local obj = folder and (childName and folder:FindFirstChild(childName) or folder:FindFirstChildOfClass("Animation"))
+	if obj and obj:IsA("Animation") and obj.AnimationId ~= "" then
+		return obj.AnimationId
+	end
+	return nil
+end
+
+local function applySyncedAnimations(msg)
+	local char = LocalPlayer and LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local animator = hum and hum:FindFirstChildOfClass("Animator")
+	if not animator then return end
+
+	if type(msg.anims) == "table" and #msg.anims > 0 then
+		-- Stop fallback tracks when explicit Studio animation tracks arrive
+		for _, tr in pairs(fallbackAnimTracks) do
+			if tr.IsPlaying then pcall(function() tr:Stop(0.12) end) end
+		end
+		local seen = {}
+		for _, a in ipairs(msg.anims) do
+			if type(a) == "table" and type(a.id) == "string" and a.id ~= "" then
+				seen[a.id] = true
+				local tr = getOrLoadTrack(animator, a.id, syncedAnimTracks)
+				if tr then
+					local sp = a.sp or 1
+					local w = a.w or 1
+					if not tr.IsPlaying then
+						pcall(function() tr:Play(0.12, w, sp) end)
+					else
+						pcall(function()
+							tr:AdjustSpeed(sp)
+							tr:AdjustWeight(w, 0.12)
+						end)
+					end
+				end
+			end
+		end
+		for aid in pairs(activeSyncedAnimIds) do
+			if not seen[aid] then
+				local tr = syncedAnimTracks[aid]
+				if tr and tr.IsPlaying then
+					pcall(function() tr:Stop(0.12) end)
+				end
+			end
+		end
+		activeSyncedAnimIds = seen
+		return
+	end
+
+	-- Fallback: infer walk/run/jump/fall from Studio speed & HumanoidState
+	local state = msg.state or lastSyncedState or "Running"
+	local spd = msg.spd or lastSyncedSpeed or 0
+	lastSyncedState = state
+	lastSyncedSpeed = spd
+
+	local desiredKey = nil
+	local desiredSpeed = 1
+	if state == "Jumping" then
+		desiredKey = "jump"
+	elseif state == "Freefall" then
+		desiredKey = "fall"
+	elseif spd > 1.0 then
+		if spd > 14 then
+			desiredKey = "run"
+			desiredSpeed = math.clamp(spd / 16, 0.6, 2.2)
+		else
+			desiredKey = "walk"
+			desiredSpeed = math.clamp(spd / 10, 0.5, 1.8)
+		end
+	end
+
+	for k, tr in pairs(fallbackAnimTracks) do
+		if k ~= desiredKey and tr.IsPlaying then
+			pcall(function() tr:Stop(0.15) end)
+		end
+	end
+
+	if desiredKey then
+		local tr = fallbackAnimTracks[desiredKey]
+		if not tr then
+			local aid = nil
+			if desiredKey == "run" then
+				aid = getAnimateId(char, "run", "RunAnim") or getAnimateId(char, "walk", "WalkAnim")
+			elseif desiredKey == "walk" then
+				aid = getAnimateId(char, "walk", "WalkAnim")
+			elseif desiredKey == "jump" then
+				aid = getAnimateId(char, "jump", "JumpAnim")
+			elseif desiredKey == "fall" then
+				aid = getAnimateId(char, "fall", "FallAnim")
+			end
+			if aid then
+				tr = getOrLoadTrack(animator, aid, {})
+				if tr then
+					fallbackAnimTracks[desiredKey] = tr
+				end
+			end
+		end
+		if tr then
+			if not tr.IsPlaying then
+				pcall(function() tr:Play(0.12, 1, desiredSpeed) end)
+			else
+				pcall(function() tr:AdjustSpeed(desiredSpeed) end)
+			end
+		end
+	end
+end
+
+local avatarSyncPending = false
+local function scheduleAvatarSync()
+	if avatarSyncPending then return end
+	avatarSyncPending = true
+	task.delay(0.3, function()
+		avatarSyncPending = false
+		if running and activeSocket and LocalPlayer then
+			sendJson({
+				type = "client_avatar",
+				userId = LocalPlayer.UserId,
+				name = LocalPlayer.Name,
+				displayName = LocalPlayer.DisplayName,
+				force = true,
+			})
+		end
+	end)
+end
+
+local function isAppearanceItem(inst)
+	return inst:IsA("Accessory")
+		or inst:IsA("Hat")
+		or inst:IsA("Shirt")
+		or inst:IsA("Pants")
+		or inst:IsA("ShirtGraphic")
+		or inst:IsA("BodyColors")
+		or inst:IsA("CharacterMesh")
+end
+
+local function hookLocalCharacterAppearance(char)
+	if not char then return end
+	char.ChildAdded:Connect(function(child)
+		if isAppearanceItem(child) then
+			scheduleAvatarSync()
+		end
+	end)
+	char.ChildRemoved:Connect(function(child)
+		if isAppearanceItem(child) then
+			scheduleAvatarSync()
+		end
+	end)
+end
+
+if LocalPlayer then
+	LocalPlayer.CharacterAdded:Connect(function(char)
+		clearSyncedAnims()
+		hookLocalCharacterAppearance(char)
+		scheduleAvatarSync()
+	end)
+	if LocalPlayer.Character then
+		hookLocalCharacterAppearance(LocalPlayer.Character)
+	end
+end
 
 local function applyPlayerMove(msg)
 	local cfArr = msg.cframe
@@ -1834,6 +2029,7 @@ local function applyPlayerMove(msg)
 		cfArr[10], cfArr[11], cfArr[12]
 	)
 	moveTargetCF = targetCF
+	applySyncedAnimations(msg)
 
 	-- Stream newly-entered Terrain chunks as the player moves around.
 	if CONFIG.STREAM_TERRAIN then
