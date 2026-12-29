@@ -59,6 +59,7 @@ local dirtySet = {}
 local sentTerrainKeys = {}
 local syncedBodyMovers = {}
 local spinActive = false
+local spinSessionId = 0
 local spinMover = nil
 local spinDiedConn = nil
 local spinNoclipConn = nil
@@ -91,62 +92,115 @@ local function zeroClientCharVelocities(char)
 	end
 end
 
+local function forceClientCharNoclip(char)
+	if not char then return end
+	for _, part in ipairs(char:GetDescendants()) do
+		if part:IsA("BasePart") and part.CanCollide then
+			pcall(function() part.CanCollide = false end)
+		end
+	end
+end
+
 local function stopClientSpin()
 	spinActive = false
+	spinSessionId += 1
+	local mySession = spinSessionId
 	local char = LocalPlayer and LocalPlayer.Character
+
 	if spinDiedConn then
 		pcall(function() spinDiedConn:Disconnect() end)
 		spinDiedConn = nil
-	end
-	if spinNoclipConn then
-		pcall(function() spinNoclipConn:Disconnect() end)
-		spinNoclipConn = nil
 	end
 	if spinMover then
 		pcall(function() spinMover:Destroy() end)
 		spinMover = nil
 	end
+	if char then
+		for _, d in ipairs(char:GetDescendants()) do
+			if d:IsA("BodyAngularVelocity") and d:GetAttribute("RoVolutionLocalSpin") then
+				pcall(function() d:Destroy() end)
+			end
+		end
+	end
+
 	local savedCanCollide = {}
 	for part, orig in pairs(spinOrigCanCollide) do
 		savedCanCollide[part] = orig
 	end
-	table.clear(spinOrigCanCollide)
+	local savedPhysProps = {}
 	for part, orig in pairs(spinOrigPhysProps) do
-		if part and part.Parent then
-			pcall(function()
-				part.CustomPhysicalProperties = (orig == false) and nil or orig
-			end)
-		end
+		savedPhysProps[part] = orig
 	end
-	table.clear(spinOrigPhysProps)
+	local savedMassless = {}
 	for part, orig in pairs(spinOrigMassless) do
-		if part and part.Parent then
-			pcall(function() part.Massless = orig end)
-		end
+		savedMassless[part] = orig
 	end
-	table.clear(spinOrigMassless)
 
+	-- Keep noclip active during cooldown while killing all angular/linear velocity
 	zeroClientCharVelocities(char)
-	-- Wait briefly with velocities zeroed before restoring CanCollide so residual momentum doesn't fling
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and (char:FindFirstChild("HumanoidRootPart") or (hum and hum.RootPart) or char.PrimaryPart)
+	if root then
+		local pos = root.Position
+		local _, yaw, _ = root.CFrame:ToOrientation()
+		pcall(function()
+			root.CFrame = CFrame.new(pos) * CFrame.Angles(0, yaw, 0)
+		end)
+	end
+
 	task.spawn(function()
-		for _ = 1, 3 do
-			RunService.Heartbeat:Wait()
-			if spinActive then return end
+		for _ = 1, 6 do
+			RunService.Stepped:Wait()
+			if mySession ~= spinSessionId then return end
+			forceClientCharNoclip(char)
 			zeroClientCharVelocities(char)
 		end
-		if spinActive then return end
+
+		for part, orig in pairs(savedPhysProps) do
+			if part and part.Parent then
+				pcall(function()
+					part.CustomPhysicalProperties = (orig == false) and nil or orig
+				end)
+			end
+		end
+		for part, orig in pairs(savedMassless) do
+			if part and part.Parent then
+				pcall(function() part.Massless = orig end)
+			end
+		end
+		zeroClientCharVelocities(char)
+
+		for _ = 1, 3 do
+			RunService.Heartbeat:Wait()
+			if mySession ~= spinSessionId then return end
+			forceClientCharNoclip(char)
+			zeroClientCharVelocities(char)
+		end
+
+		if spinNoclipConn then
+			pcall(function() spinNoclipConn:Disconnect() end)
+			spinNoclipConn = nil
+		end
 		for part, orig in pairs(savedCanCollide) do
 			if part and part.Parent then
 				pcall(function() part.CanCollide = orig end)
 			end
 		end
+		table.clear(spinOrigCanCollide)
+		table.clear(spinOrigPhysProps)
+		table.clear(spinOrigMassless)
 	end)
 end
 
 local function startClientSpin()
 	local char = LocalPlayer and LocalPlayer.Character
 	if not char then return end
-	stopClientSpin()
+	if spinDiedConn then pcall(function() spinDiedConn:Disconnect() end); spinDiedConn = nil end
+	if spinMover then pcall(function() spinMover:Destroy() end); spinMover = nil end
+	if spinNoclipConn then pcall(function() spinNoclipConn:Disconnect() end); spinNoclipConn = nil end
+	spinSessionId += 1
+	local mySession = spinSessionId
+	spinActive = true
 
 	for _, child in next, char:GetDescendants() do
 		if child:IsA("BasePart") then
@@ -162,24 +216,20 @@ local function startClientSpin()
 	end
 
 	spinNoclipConn = RunService.Stepped:Connect(function()
-		if not spinActive or not char.Parent then return end
-		for _, child in next, char:GetDescendants() do
-			if child:IsA("BasePart") and child.CanCollide then
-				child.CanCollide = false
-			end
-		end
+		if not spinActive or mySession ~= spinSessionId or not char.Parent then return end
+		forceClientCharNoclip(char)
 	end)
 
-	spinActive = true
 	task.spawn(function()
 		task.wait(0.1)
-		if not spinActive or not char.Parent then return end
+		if not spinActive or mySession ~= spinSessionId or not char.Parent then return end
 		local hum = char:FindFirstChildOfClass("Humanoid")
 		local root = char:FindFirstChild("HumanoidRootPart") or (hum and hum.RootPart) or char.PrimaryPart
 		if not root then return end
 
 		local bambam = Instance.new("BodyAngularVelocity")
 		bambam.Name = HttpService:GenerateGUID(false)
+		bambam:SetAttribute("RoVolutionLocalSpin", true)
 		bambam.Parent = root
 		bambam.AngularVelocity = Vector3.new(0, 99999, 0)
 		bambam.MaxTorque = Vector3.new(0, math.huge, 0)
@@ -203,13 +253,13 @@ local function startClientSpin()
 		end
 
 		repeat
-			if not bambam.Parent then break end
+			if not bambam.Parent or mySession ~= spinSessionId then break end
 			bambam.AngularVelocity = Vector3.new(0, 99999, 0)
 			task.wait(0.2)
-			if not spinActive or not bambam.Parent then break end
+			if not spinActive or mySession ~= spinSessionId or not bambam.Parent then break end
 			bambam.AngularVelocity = Vector3.new(0, 0, 0)
 			task.wait(0.1)
-		until not spinActive
+		until not spinActive or mySession ~= spinSessionId
 	end)
 end
 local sendToolSync
