@@ -1824,6 +1824,8 @@ local MOVE_SMOOTH_SPEED = 45
 local syncedAnimTracks = {}      -- AnimationId -> AnimationTrack
 local activeSyncedAnimIds = {}   -- AnimationId -> true
 local fallbackAnimTracks = {}    -- "walk" | "run" | "jump" | "fall" -> AnimationTrack
+local usingExplicitAnims = false
+local lastFallbackKey = nil
 local lastSyncedState = nil
 local lastSyncedSpeed = 0
 
@@ -1837,6 +1839,8 @@ local function clearSyncedAnims()
 	table.clear(syncedAnimTracks)
 	table.clear(activeSyncedAnimIds)
 	table.clear(fallbackAnimTracks)
+	usingExplicitAnims = false
+	lastFallbackKey = nil
 end
 
 local function getOrLoadTrack(animator, animId, cache)
@@ -1869,11 +1873,14 @@ local function applySyncedAnimations(msg)
 	local animator = hum and hum:FindFirstChildOfClass("Animator")
 	if not animator then return end
 
-	if type(msg.anims) == "table" and #msg.anims > 0 then
-		-- Stop fallback tracks when explicit Studio animation tracks arrive
+	-- If server sends an explicit anims list (even empty {}), own all tracks exclusively
+	if type(msg.anims) == "table" then
+		usingExplicitAnims = true
 		for _, tr in pairs(fallbackAnimTracks) do
-			if tr.IsPlaying then pcall(function() tr:Stop(0.12) end) end
+			if tr.IsPlaying then pcall(function() tr:Stop(0.15) end) end
 		end
+		lastFallbackKey = nil
+
 		local seen = {}
 		for _, a in ipairs(msg.anims) do
 			if type(a) == "table" and type(a.id) == "string" and a.id ~= "" then
@@ -1883,11 +1890,15 @@ local function applySyncedAnimations(msg)
 					local sp = a.sp or 1
 					local w = a.w or 1
 					if not tr.IsPlaying then
-						pcall(function() tr:Play(0.12, w, sp) end)
+						pcall(function() tr:Play(0.15, w, sp) end)
 					else
 						pcall(function()
-							tr:AdjustSpeed(sp)
-							tr:AdjustWeight(w, 0.12)
+							if math.abs(tr.Speed - sp) > 0.05 then
+								tr:AdjustSpeed(sp)
+							end
+							if math.abs(tr.WeightCurrent - w) > 0.05 then
+								tr:AdjustWeight(w, 0.12)
+							end
 						end)
 					end
 				end
@@ -1897,7 +1908,7 @@ local function applySyncedAnimations(msg)
 			if not seen[aid] then
 				local tr = syncedAnimTracks[aid]
 				if tr and tr.IsPlaying then
-					pcall(function() tr:Stop(0.12) end)
+					pcall(function() tr:Stop(0.15) end)
 				end
 			end
 		end
@@ -1905,7 +1916,12 @@ local function applySyncedAnimations(msg)
 		return
 	end
 
-	-- Fallback: infer walk/run/jump/fall from Studio speed & HumanoidState
+	-- Never run fallback on top of explicit Studio animation tracks!
+	if usingExplicitAnims then
+		return
+	end
+
+	-- Fallback: infer walk/run/jump/fall from Studio speed & HumanoidState with hysteresis
 	local state = msg.state or lastSyncedState or "Running"
 	local spd = msg.spd or lastSyncedSpeed or 0
 	lastSyncedState = state
@@ -1917,7 +1933,7 @@ local function applySyncedAnimations(msg)
 		desiredKey = "jump"
 	elseif state == "Freefall" then
 		desiredKey = "fall"
-	elseif spd > 1.0 then
+	elseif (lastFallbackKey == "walk" or lastFallbackKey == "run") and spd > 0.8 or spd > 1.5 then
 		if spd > 14 then
 			desiredKey = "run"
 			desiredSpeed = math.clamp(spd / 16, 0.6, 2.2)
@@ -1927,10 +1943,13 @@ local function applySyncedAnimations(msg)
 		end
 	end
 
-	for k, tr in pairs(fallbackAnimTracks) do
-		if k ~= desiredKey and tr.IsPlaying then
-			pcall(function() tr:Stop(0.15) end)
+	if desiredKey ~= lastFallbackKey then
+		for k, tr in pairs(fallbackAnimTracks) do
+			if k ~= desiredKey and tr.IsPlaying then
+				pcall(function() tr:Stop(0.15) end)
+			end
 		end
+		lastFallbackKey = desiredKey
 	end
 
 	if desiredKey then
@@ -1947,7 +1966,7 @@ local function applySyncedAnimations(msg)
 				aid = getAnimateId(char, "fall", "FallAnim")
 			end
 			if aid then
-				tr = getOrLoadTrack(animator, aid, {})
+				tr = getOrLoadTrack(animator, aid, syncedAnimTracks)
 				if tr then
 					fallbackAnimTracks[desiredKey] = tr
 				end
@@ -1955,8 +1974,8 @@ local function applySyncedAnimations(msg)
 		end
 		if tr then
 			if not tr.IsPlaying then
-				pcall(function() tr:Play(0.12, 1, desiredSpeed) end)
-			else
+				pcall(function() tr:Play(0.15, 1, desiredSpeed) end)
+			elseif math.abs(tr.Speed - desiredSpeed) > 0.08 then
 				pcall(function() tr:AdjustSpeed(desiredSpeed) end)
 			end
 		end
