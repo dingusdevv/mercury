@@ -28,7 +28,7 @@ local CONFIG = {
 	RECONSTRUCT_UNIONS = true,       -- Raycast UnionOperations to recover holes, wedges, and cutouts
 	UNION_VOXEL_RES = 10,
 	STREAM_PLAYER_GUI = true,        -- Stream all LocalPlayer.PlayerGui (excludes CoreGui)
-	ALLOWED_COREGUI_FOLDER = "d2f8b9bbfa3bbb10e639f4d2c3004c9100f024ff1ea6def71d43701f05f3d03b",             -- Column resolution for complex union fallback (4-10)           -- Stream Terrain water properties, Clouds, and voxels
+	ALLOWED_COREGUI_FOLDER = "d5403896838cce5b917baa9e272e84d8f194878d815c4bba514128c0c4845f2a",             -- Column resolution for complex union fallback (4-10)           -- Stream Terrain water properties, Clouds, and voxels
 	TERRAIN_CHUNK_VOXELS = 32,       -- Voxels per chunk edge (multiple of 4; 32 = 128 studs)
 	TERRAIN_RADIUS_CHUNKS = 3,       -- Streams (2*R+1)^2 horizontal chunks around focus pos
 	TERRAIN_MIN_Y = -64,             -- Min terrain Y in studs (aligned to 4)
@@ -1772,12 +1772,15 @@ local function streamFullSnapshot()
 				warn("[RoVolution Client] CoreGui folder not found: " .. CONFIG.ALLOWED_COREGUI_FOLDER)
 				return
 			end
+			local cam = Workspace.CurrentCamera
+			local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
 			uiItems[#uiItems + 1] = {
 				id = getOrCreateId(cgFolder),
 				n = cgFolder.Name,
 				c = "Folder",
 				root = "playergui",
 				icfRoot = true,
+				vp = { math.floor(vp.X + 0.5), math.floor(vp.Y + 0.5) },
 			}
 			local cgCount = 0
 			for _, desc in ipairs(cgFolder:GetDescendants()) do
