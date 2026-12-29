@@ -694,8 +694,61 @@ local function analyzeUnionShape(inst)
 			end
 		end
 
+		local flat, solid = true, 0
+		for _, row in pairs(grid) do
+			for _, c in pairs(row) do
+				solid += 1
+				if math.abs(c[1] + hy) > tol or math.abs(c[2] - hy) > tol then flat = false end
+			end
+		end
+
+		if flat and not full then
+			local raw, R = {}, math.sqrt(hx * hx + hz * hz) + 1
+			for i = 0, 359 do
+				local a = math.rad(i)
+				local x, z = math.cos(a) * R, math.sin(a) * R
+				local hit = Workspace:Raycast(cf:PointToWorldSpace(toAxisLocal(x, 0, z)),
+					cf:VectorToWorldSpace(toAxisLocal(-x, 0, -z)), params)
+				if hit then
+					local p = cf:PointToObjectSpace(hit.Position)
+					local u = if axis == "X" then p.Y else p.X
+					local v = if axis == "Z" then p.Y else p.Z
+					table.insert(raw, Vector2.new(u, v))
+				end
+			end
+
+			-- drop points that lie on a straight edge
+			local keep, last = { raw[1] }, 1
+			for i = 2, #raw do
+				local a, b = raw[last], raw[i % #raw + 1]
+				local d = (b - a).Unit
+				for j = last + 1, i do
+					if math.abs(d:Cross(raw[j] - a)) > 0.05 then
+						table.insert(keep, raw[i])
+						last = i
+						break
+					end
+				end
+			end
+
+			local area = 0
+			for i, a in ipairs(keep) do
+				area += a:Cross(keep[i % #keep + 1]) / 2
+			end
+
+			if #raw == 360 and math.abs(math.abs(area) - solid * cellX * cellZ) < math.abs(area) * 0.03 then
+				local pts = {}
+				for _, p in ipairs(keep) do
+					local q = toAxisLocal(p.X, 0, p.Y)
+					table.insert(pts, { round3(q.X), round3(q.Y), round3(q.Z) })
+				end
+				local n = toAxisLocal(0, 1, 0)
+				result = { kind = "prism", pts = pts, n = { n.X, n.Y, n.Z }, t = hy * 2 }
+			end
+		end
+
 		local boxes, used = {}, {}
-		for iz = 1, full and 0 or nz do
+		for iz = 1, (full or result) and 0 or nz do
 			for ix = 1, nx do
 				local s = grid[iz][ix]
 				local function free(x, z)
