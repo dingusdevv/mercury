@@ -2051,16 +2051,48 @@ local moveConn = RunService.Heartbeat:Connect(function(dt)
 
 	local char = LocalPlayer and LocalPlayer.Character
 	if not char then return end
+	local hasAngularMover = false
+	local hasLinearMover = false
+	if syncedBodyMovers then
+		for id, mover in pairs(syncedBodyMovers) do
+			if mover and mover.Parent then
+				if mover:IsA("BodyAngularVelocity") or mover:IsA("BodyGyro") or mover:IsA("RocketPropulsion") then
+					hasAngularMover = true
+				end
+				if mover:IsA("BodyVelocity") or mover:IsA("BodyPosition") or mover:IsA("BodyForce") or mover:IsA("BodyThrust") or mover:IsA("RocketPropulsion") then
+					hasLinearMover = true
+				end
+			else
+				syncedBodyMovers[id] = nil
+			end
+		end
+	end
+
 	local hrp = char:FindFirstChild("HumanoidRootPart")
 	if hrp then
-		if (hrp.CFrame.Position - moveTargetCF.Position).Magnitude > 25 then
-			hrp.CFrame = moveTargetCF
+		local posDiff = (hrp.CFrame.Position - moveTargetCF.Position).Magnitude
+		if hasAngularMover then
+			-- Preserve client physics rotation so BodyAngularVelocity / BodyGyro can spin freely
+			if posDiff > 25 then
+				hrp.CFrame = CFrame.new(moveTargetCF.Position) * hrp.CFrame.Rotation
+			elseif posDiff > 0.05 then
+				local newPos = hrp.CFrame.Position:Lerp(moveTargetCF.Position, alpha)
+				hrp.CFrame = CFrame.new(newPos) * hrp.CFrame.Rotation
+			end
 		else
-			hrp.CFrame = hrp.CFrame:Lerp(moveTargetCF, alpha)
+			if posDiff > 25 then
+				hrp.CFrame = moveTargetCF
+			else
+				hrp.CFrame = hrp.CFrame:Lerp(moveTargetCF, alpha)
+			end
 		end
 		if CONFIG.ZERO_VELOCITY then
-			hrp.AssemblyLinearVelocity = Vector3.zero
-			hrp.AssemblyAngularVelocity = Vector3.zero
+			if not hasLinearMover then
+				hrp.AssemblyLinearVelocity = Vector3.zero
+			end
+			if not hasAngularMover then
+				hrp.AssemblyAngularVelocity = Vector3.zero
+			end
 		end
 	else
 		pcall(function()
