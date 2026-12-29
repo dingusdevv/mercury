@@ -57,6 +57,7 @@ local dirtyHead = 1
 local dirtyTail = 0
 local dirtySet = {}
 local sentTerrainKeys = {}
+local syncedBodyMovers = {}
 local sendToolSync
 local terrainChunkHashes = {}
 
@@ -2174,6 +2175,119 @@ local function handleServerMessage(raw)
 			end
 			pcall(function() tool:Activate() end)
 		end
+	elseif msg.type == "body_mover_add" then
+		local char = LocalPlayer and LocalPlayer.Character
+		if not char or type(msg.id) ~= "string" or type(msg.className) ~= "string" then return end
+		local parent = (type(msg.parentName) == "string" and char:FindFirstChild(msg.parentName, true))
+			or char:FindFirstChild("HumanoidRootPart")
+			or char.PrimaryPart
+		if not parent or not parent:IsA("BasePart") then return end
+		syncedBodyMovers = syncedBodyMovers or {}
+		if syncedBodyMovers[msg.id] then
+			pcall(function() syncedBodyMovers[msg.id]:Destroy() end)
+			syncedBodyMovers[msg.id] = nil
+		end
+		local ok, mover = pcall(Instance.new, msg.className)
+		if not ok or not mover or not mover:IsA("BodyMover") then return end
+		if type(msg.name) == "string" then mover.Name = msg.name end
+		local function decodeNum(v)
+			if v == "inf" then return math.huge end
+			if v == "-inf" then return -math.huge end
+			return tonumber(v) or 0
+		end
+		local function applyMoverProp(prop, val)
+			if type(val) == "table" then
+				if #val == 3 then
+					pcall(function() mover[prop] = Vector3.new(decodeNum(val[1]), decodeNum(val[2]), decodeNum(val[3])) end)
+				elseif #val == 12 then
+					pcall(function()
+						mover[prop] = CFrame.new(
+							decodeNum(val[1]), decodeNum(val[2]), decodeNum(val[3]),
+							decodeNum(val[4]), decodeNum(val[5]), decodeNum(val[6]),
+							decodeNum(val[7]), decodeNum(val[8]), decodeNum(val[9]),
+							decodeNum(val[10]), decodeNum(val[11]), decodeNum(val[12])
+						)
+					end)
+				end
+			elseif type(val) == "number" or val == "inf" or val == "-inf" then
+				pcall(function() mover[prop] = decodeNum(val) end)
+			elseif val ~= nil then
+				pcall(function() mover[prop] = val end)
+			end
+		end
+		if type(msg.props) == "table" then
+			for prop, val in pairs(msg.props) do
+				applyMoverProp(prop, val)
+			end
+		end
+		mover.Parent = parent
+		syncedBodyMovers[msg.id] = mover
+	elseif msg.type == "body_mover_update" then
+		local mover = syncedBodyMovers and msg.id and syncedBodyMovers[tostring(msg.id)]
+		if not mover or not mover.Parent or type(msg.prop) ~= "string" then return end
+		local val = msg.value
+		local function decodeNum(v)
+			if v == "inf" then return math.huge end
+			if v == "-inf" then return -math.huge end
+			return tonumber(v) or 0
+		end
+		if type(val) == "table" then
+			if #val == 3 then
+				pcall(function() mover[msg.prop] = Vector3.new(decodeNum(val[1]), decodeNum(val[2]), decodeNum(val[3])) end)
+			elseif #val == 12 then
+				pcall(function()
+					mover[msg.prop] = CFrame.new(
+						decodeNum(val[1]), decodeNum(val[2]), decodeNum(val[3]),
+						decodeNum(val[4]), decodeNum(val[5]), decodeNum(val[6]),
+						decodeNum(val[7]), decodeNum(val[8]), decodeNum(val[9]),
+						decodeNum(val[10]), decodeNum(val[11]), decodeNum(val[12])
+					)
+				end)
+			end
+		elseif type(val) == "number" or val == "inf" or val == "-inf" then
+			pcall(function() mover[msg.prop] = decodeNum(val) end)
+		elseif val ~= nil then
+			pcall(function() mover[msg.prop] = val end)
+		end
+	elseif msg.type == "body_mover_remove" then
+		if syncedBodyMovers and msg.id then
+			local id = tostring(msg.id)
+			local mover = syncedBodyMovers[id]
+			if mover then
+				pcall(function() mover:Destroy() end)
+				syncedBodyMovers[id] = nil
+			end
+		end
+	elseif msg.type == "char_prop" then
+		local char = LocalPlayer and LocalPlayer.Character
+		if not char or type(msg.prop) ~= "string" then return end
+		local targetObj = nil
+		if msg.target == "humanoid" then
+			targetObj = char:FindFirstChildOfClass("Humanoid")
+		elseif msg.target == "part" and type(msg.partName) == "string" then
+			targetObj = char:FindFirstChild(msg.partName, true)
+			if targetObj and not targetObj:IsA("BasePart") then targetObj = nil end
+		end
+		if not targetObj then return end
+		local val = msg.value
+		if msg.isNil then
+			pcall(function() targetObj[msg.prop] = nil end)
+		elseif msg.prop == "Color" and type(val) == "table" and #val >= 3 then
+			pcall(function() targetObj.Color = Color3.fromRGB(val[1], val[2], val[3]) end)
+		elseif msg.prop == "Size" and type(val) == "table" and #val >= 3 then
+			pcall(function() targetObj.Size = Vector3.new(val[1], val[2], val[3]) end)
+		elseif msg.prop == "Material" and type(val) == "string" then
+			local ok, mat = pcall(function() return Enum.Material[val] end)
+			if ok and mat then pcall(function() targetObj.Material = mat end) end
+		elseif msg.prop == "CustomPhysicalProperties" and type(val) == "table" and #val >= 3 then
+			local fw = val[4] or 1
+			local ew = val[5] or 1
+			pcall(function()
+				targetObj.CustomPhysicalProperties = PhysicalProperties.new(val[1], val[2], val[3], fw, ew)
+			end)
+		elseif val ~= nil then
+			pcall(function() targetObj[msg.prop] = val end)
+		end
 	elseif msg.type == "ui_click" then
 		local btn = msg.id and idToInstance[tostring(msg.id)]
 		if btn and btn:IsA("GuiButton") then
@@ -2494,6 +2608,10 @@ end
 local function stop()
 	running = false
 	if moveConn then pcall(function() moveConn:Disconnect() end) end
+	for id, mover in pairs(syncedBodyMovers) do
+		pcall(function() mover:Destroy() end)
+		syncedBodyMovers[id] = nil
+	end
 	clearConnections()
 	if activeSocket then
 		activeSocket:Close()
