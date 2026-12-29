@@ -189,6 +189,13 @@ local function stopClientSpin()
 		table.clear(spinOrigCanCollide)
 		table.clear(spinOrigPhysProps)
 		table.clear(spinOrigMassless)
+		local h = char and char:FindFirstChildOfClass("Humanoid")
+		if h then
+			pcall(function()
+				h:SetStateEnabled(Enum.HumanoidStateType.FallingDown, true)
+				h:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, true)
+			end)
+		end
 	end)
 end
 
@@ -215,9 +222,25 @@ local function startClientSpin()
 		end
 	end
 
+	local humEarly = char:FindFirstChildOfClass("Humanoid")
+	if humEarly then
+		pcall(function()
+			humEarly:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
+			humEarly:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false)
+		end)
+	end
+
 	spinNoclipConn = RunService.Stepped:Connect(function()
 		if not spinActive or mySession ~= spinSessionId or not char.Parent then return end
 		forceClientCharNoclip(char)
+		local h = char:FindFirstChildOfClass("Humanoid")
+		local r = char:FindFirstChild("HumanoidRootPart") or (h and h.RootPart) or char.PrimaryPart
+		if r then
+			local lv = r.AssemblyLinearVelocity
+			if lv.Magnitude > 120 then
+				r.AssemblyLinearVelocity = lv.Unit * 120
+			end
+		end
 	end)
 
 	task.spawn(function()
@@ -236,7 +259,7 @@ local function startClientSpin()
 		bambam.P = math.huge
 		spinMover = bambam
 
-		for _, v in next, char:GetChildren() do
+		for _, v in next, char:GetDescendants() do
 			if v:IsA("BasePart") then
 				if spinOrigMassless[v] == nil then
 					spinOrigMassless[v] = v.Massless
