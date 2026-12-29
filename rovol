@@ -77,8 +77,23 @@ local function isExcludedPlayerGui(inst, pgui)
 	return false
 end
 
+local function zeroClientCharVelocities(char)
+	if not char then return end
+	for _, part in ipairs(char:GetDescendants()) do
+		if part:IsA("BasePart") then
+			pcall(function()
+				part.AssemblyLinearVelocity = Vector3.zero
+				part.AssemblyAngularVelocity = Vector3.zero
+				part.Velocity = Vector3.zero
+				part.RotVelocity = Vector3.zero
+			end)
+		end
+	end
+end
+
 local function stopClientSpin()
 	spinActive = false
+	local char = LocalPlayer and LocalPlayer.Character
 	if spinDiedConn then
 		pcall(function() spinDiedConn:Disconnect() end)
 		spinDiedConn = nil
@@ -91,10 +106,9 @@ local function stopClientSpin()
 		pcall(function() spinMover:Destroy() end)
 		spinMover = nil
 	end
+	local savedCanCollide = {}
 	for part, orig in pairs(spinOrigCanCollide) do
-		if part and part.Parent then
-			pcall(function() part.CanCollide = orig end)
-		end
+		savedCanCollide[part] = orig
 	end
 	table.clear(spinOrigCanCollide)
 	for part, orig in pairs(spinOrigPhysProps) do
@@ -111,6 +125,22 @@ local function stopClientSpin()
 		end
 	end
 	table.clear(spinOrigMassless)
+
+	zeroClientCharVelocities(char)
+	-- Wait briefly with velocities zeroed before restoring CanCollide so residual momentum doesn't fling
+	task.spawn(function()
+		for _ = 1, 3 do
+			RunService.Heartbeat:Wait()
+			if spinActive then return end
+			zeroClientCharVelocities(char)
+		end
+		if spinActive then return end
+		for part, orig in pairs(savedCanCollide) do
+			if part and part.Parent then
+				pcall(function() part.CanCollide = orig end)
+			end
+		end
+	end)
 end
 
 local function startClientSpin()
