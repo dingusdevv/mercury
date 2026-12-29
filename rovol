@@ -567,6 +567,53 @@ local function analyzeUnionShape(inst)
 		end
 	end
 
+	if not result and cornerHits == 4 then
+		local reach = math.sqrt(hx * hx + hz * hz) * 2
+		local function dist(x, z, dx, dz)
+			local hit = Workspace:Raycast(
+				cf:PointToWorldSpace(toAxisLocal(x, 0, z)),
+				cf:VectorToWorldSpace(toAxisLocal(dx * reach, 0, dz * reach)),
+				params)
+			return hit and hit.Distance
+		end
+
+		-- find the enclosed empty spot nearest the centre
+		local cx, cz, best = nil, nil, math.huge
+		for ix = -16, 16 do
+			for iz = -16, 16 do
+				local x, z = ix / 17 * hx, iz / 17 * hz
+				local d = x * x + z * z
+				if d < best and not castDown(x, z) and dist(x, z, 1, 0) and dist(x, z, -1, 0)
+					and dist(x, z, 0, 1) and dist(x, z, 0, -1) then
+					cx, cz, best = x, z, d
+				end
+			end
+		end
+
+		if cx then
+			for _ = 1, 4 do
+				local a, b = dist(cx, cz, 1, 0), dist(cx, cz, -1, 0)
+				if a and b then cx += (a - b) / 2 end
+				local c, d = dist(cx, cz, 0, 1), dist(cx, cz, 0, -1)
+				if c and d then cz += (c - d) / 2 end
+			end
+			local sum, count, lo, hi = 0, 0, math.huge, 0
+			for i = 0, 7 do
+				local a = i * math.pi / 4
+				local r = dist(cx, cz, math.cos(a), math.sin(a))
+				if r then
+					sum, count = sum + r, count + 1
+					lo, hi = math.min(lo, r), math.max(hi, r)
+				end
+			end
+			print("hole test", inst.Name, count, lo, hi)
+			if count == 8 and hi / lo <= 1.15 then
+				local off = toAxisLocal(cx, 0, cz)
+				result = { kind = "hole", r = round3(sum / 8), axis = axis, off = { off.X, off.Y, off.Z } }
+			end
+		end
+	end
+
 	-- 2. Check for simple corner triangle / wedge cutout (1 corner empty, 3 hit)
 	if not result and cornerHits == 3 and centerHit then
 		local su, sv
