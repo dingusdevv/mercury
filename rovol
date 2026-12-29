@@ -1603,6 +1603,23 @@ local function serializeWorkspaceProps()
 	return props
 end
 
+local function readMapUri(inst, propName, contentPropName)
+	local s = safeGet(inst, propName)
+	if type(s) == "string" and s ~= "" then
+		return s
+	end
+	if contentPropName then
+		local c = safeGet(inst, contentPropName)
+		if c then
+			local uri = safeGet(c, "Uri")
+			if type(uri) == "string" and uri ~= "" then
+				return uri
+			end
+		end
+	end
+	return nil
+end
+
 local function serializeMaterialService()
 	local out = {
 		use2022 = safeGet(MaterialService, "Use2022Materials"),
@@ -1617,24 +1634,31 @@ local function serializeMaterialService()
 			out.overrides[mat.Name] = ov
 		end
 	end
-	for _, child in ipairs(MaterialService:GetDescendants()) do
-		if child:IsA("MaterialVariant") then
-			local v = {
-				name = child.Name,
-				baseMaterial = child.BaseMaterial.Name,
-				studsPerTile = round3(child.StudsPerTile),
-			}
-			local mp = safeGet(child, "MaterialPattern")
-			if mp then v.materialPattern = mp.Name end
-			local cm = safeGet(child, "ColorMap")
-			local nm = safeGet(child, "NormalMap")
-			local mm = safeGet(child, "MetalnessMap")
-			local rm = safeGet(child, "RoughnessMap")
-			if type(cm) == "string" and cm ~= "" then v.colorMap = cm end
-			if type(nm) == "string" and nm ~= "" then v.normalMap = nm end
-			if type(mm) == "string" and mm ~= "" then v.metalnessMap = mm end
-			if type(rm) == "string" and rm ~= "" then v.roughnessMap = rm end
-			table.insert(out.variants, v)
+	local okDesc, descs = pcall(function()
+		return MaterialService:GetDescendants()
+	end)
+	if okDesc and type(descs) == "table" then
+		for _, child in ipairs(descs) do
+			if child:IsA("MaterialVariant") then
+				local bm = safeGet(child, "BaseMaterial")
+				local spt = safeGet(child, "StudsPerTile")
+				local v = {
+					name = child.Name,
+					baseMaterial = bm and bm.Name or "Plastic",
+					studsPerTile = type(spt) == "number" and round3(spt) or 10,
+				}
+				local mp = safeGet(child, "MaterialPattern")
+				if mp then v.materialPattern = mp.Name end
+				local cm = readMapUri(child, "ColorMap", "ColorMapContent")
+				local nm = readMapUri(child, "NormalMap", "NormalMapContent")
+				local mm = readMapUri(child, "MetalnessMap", "MetalnessMapContent")
+				local rm = readMapUri(child, "RoughnessMap", "RoughnessMapContent")
+				if cm then v.colorMap = cm end
+				if nm then v.normalMap = nm end
+				if mm then v.metalnessMap = mm end
+				if rm then v.roughnessMap = rm end
+				table.insert(out.variants, v)
+			end
 		end
 	end
 	return out
@@ -2043,9 +2067,26 @@ local function streamFullSnapshot()
 			displayName = LocalPlayer.DisplayName,
 		})
 	end
-	sendJson({ type = "workspace_props", props = serializeWorkspaceProps() })
-	sendJson({ type = "material_service_update", data = serializeMaterialService() })
-	sendJson({ type = "lighting_update", lighting = serializeLighting() })
+	local okWp, wsProps = pcall(serializeWorkspaceProps)
+	if not okWp then wsProps = nil end
+	local okMs, msData = pcall(serializeMaterialService)
+	if not okMs then msData = nil end
+	if wsProps then
+		print(string.format("[RoVolution Client] Syncing Workspace (Gravity=%s)", tostring(wsProps.gravity)))
+		sendJson({ type = "workspace_props", props = wsProps })
+	end
+	if msData then
+		local ovCount = 0
+		for _ in pairs(msData.overrides or {}) do ovCount += 1 end
+		print(string.format("[RoVolution Client] Syncing MaterialService (variants=%d, overrides=%d)", #(msData.variants or {}), ovCount))
+		sendJson({ type = "material_service_update", data = msData })
+	end
+	sendJson({
+		type = "lighting_update",
+		lighting = serializeLighting(),
+		workspaceProps = wsProps,
+		materialService = msData,
+	})
 	sendJson({ type = "lighting_children_update", items = serializeLightingChildren() })
 
 	if CONFIG.STREAM_TERRAIN then
