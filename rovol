@@ -484,91 +484,6 @@ local function analyzeUnionShape(inst)
 		return Workspace:Raycast(origin, dir, params)
 	end
 
-	do
-		local function thin(pos)
-			local p = cf:PointToObjectSpace(pos)
-			return if axis == "X" then p.X elseif axis == "Z" then p.Z else p.Y
-		end
-		local function column(u, v)
-			local top = castDown(u, v)
-			if not top then return end
-			local bottom = castUp(u, v)
-			return bottom and thin(bottom.Position) or -hy, thin(top.Position)
-		end
-
-		local levels = {}
-		local function addLevel(y)
-			for _, l in ipairs(levels) do
-				if math.abs(l - y) < 0.1 then return end
-			end
-			table.insert(levels, y)
-		end
-		for i = 1, 64 do
-			for j = 1, 64 do
-				local lo, hi = column(-hx + (i - 0.5) * hx / 32, -hz + (j - 0.5) * hz / 32)
-				if lo then addLevel(lo) addLevel(hi) end
-			end
-			if #levels > 8 then break end
-		end
-		table.sort(levels)
-
-		if #levels >= 2 and #levels <= 8 then
-			local quads = {}
-			for k = 1, #levels - 1 do
-				local y0, y1 = levels[k], levels[k + 1]
-				local y = (y0 + y1) / 2
-				local function solid(u, v)
-					local lo, hi = column(u, v)
-					return lo ~= nil and lo < y and y < hi
-				end
-				local function spans(v)
-					local out, last, was = {}, -hx - 0.1, false
-					for i = 1, 257 do
-						local u = if i > 256 then hx + 0.1 else -hx + (i - 0.5) * hx / 128
-						local now = solid(u, v)
-						if now ~= was then
-							local a, b = last, u
-							for _ = 1, 14 do
-								local m = (a + b) / 2
-								if solid(m, v) == was then a = m else b = m end
-							end
-							table.insert(out, (a + b) / 2)
-						end
-						last, was = u, now
-					end
-					return out
-				end
-				local function fill(v0, v1, depth)
-					local e = (v1 - v0) * 0.001
-					local a, m, b = spans(v0 + e), spans((v0 + v1) / 2), spans(v1 - e)
-					local straight = #a == #m and #m == #b
-					if straight then
-						for i = 1, #m do
-							if math.abs((a[i] + b[i]) / 2 - m[i]) > 0.05 then straight = false break end
-						end
-					end
-					if straight or depth >= 7 then
-						local p, q = if straight then a else m, if straight then b else m
-						for i = 1, #m, 2 do
-							table.insert(quads, { p[i], p[i + 1], v0, q[i], q[i + 1], v1, y0, y1 })
-						end
-					else
-						local mid = (v0 + v1) / 2
-						fill(v0, mid, depth + 1)
-						fill(mid, v1, depth + 1)
-					end
-				end
-				for s = 0, 31 do
-					fill(-hz + s * hz / 16, -hz + (s + 1) * hz / 16, 0)
-				end
-			end
-			if #quads > 0 then
-				if toggledQuery then inst.CanQuery = prevCanQuery end
-				return { kind = "slabs", axis = axis, quads = quads }
-			end
-		end
-	end
-
 	local result = nil
 
 	-- 1. Check for center hole (supports BOTH square-with-hole AND thin circular rings!)
@@ -756,8 +671,8 @@ local function analyzeUnionShape(inst)
 			if axis == "X" then return p.X elseif axis == "Z" then return p.Z end
 			return p.Y
 		end
-		local nx = math.clamp(math.ceil(hx * 2), 8, 64)
-		local nz = math.clamp(math.ceil(hz * 2), 8, 64)
+		local nx = math.clamp(math.ceil(hx * 2), 8, 32)
+		local nz = math.clamp(math.ceil(hz * 2), 8, 32)
 		local cellX, cellZ = hx * 2 / nx, hz * 2 / nz
 		local tol = math.max(0.05, hy * 0.08)
 		local grid, full = {}, true
@@ -779,61 +694,8 @@ local function analyzeUnionShape(inst)
 			end
 		end
 
-		local flat, solid = true, 0
-		for _, row in pairs(grid) do
-			for _, c in pairs(row) do
-				solid += 1
-				if math.abs(c[1] + hy) > tol or math.abs(c[2] - hy) > tol then flat = false end
-			end
-		end
-
-		if flat and not full then
-			local raw, R = {}, math.sqrt(hx * hx + hz * hz) + 1
-			for i = 0, 359 do
-				local a = math.rad(i)
-				local x, z = math.cos(a) * R, math.sin(a) * R
-				local hit = Workspace:Raycast(cf:PointToWorldSpace(toAxisLocal(x, 0, z)),
-					cf:VectorToWorldSpace(toAxisLocal(-x, 0, -z)), params)
-				if hit then
-					local p = cf:PointToObjectSpace(hit.Position)
-					local u = if axis == "X" then p.Y else p.X
-					local v = if axis == "Z" then p.Y else p.Z
-					table.insert(raw, Vector2.new(u, v))
-				end
-			end
-
-			-- drop points that lie on a straight edge
-			local keep, last = { raw[1] }, 1
-			for i = 2, #raw do
-				local a, b = raw[last], raw[i % #raw + 1]
-				local d = (b - a).Unit
-				for j = last + 1, i do
-					if math.abs(d:Cross(raw[j] - a)) > 0.05 then
-						table.insert(keep, raw[i])
-						last = i
-						break
-					end
-				end
-			end
-
-			local area = 0
-			for i, a in ipairs(keep) do
-				area += a:Cross(keep[i % #keep + 1]) / 2
-			end
-
-			if #raw == 360 and math.abs(math.abs(area) - solid * cellX * cellZ) < math.abs(area) * 0.03 then
-				local pts = {}
-				for _, p in ipairs(keep) do
-					local q = toAxisLocal(p.X, 0, p.Y)
-					table.insert(pts, { round3(q.X), round3(q.Y), round3(q.Z) })
-				end
-				local n = toAxisLocal(0, 1, 0)
-				result = { kind = "prism", pts = pts, n = { n.X, n.Y, n.Z }, t = hy * 2 }
-			end
-		end
-
 		local boxes, used = {}, {}
-		for iz = 1, (full or result) and 0 or nz do
+		for iz = 1, full and 0 or nz do
 			for ix = 1, nx do
 				local s = grid[iz][ix]
 				local function free(x, z)
