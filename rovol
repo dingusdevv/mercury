@@ -1735,7 +1735,7 @@ local function streamFullSnapshot()
 
 	sendJson({ type = "world_snapshot_start", total = totalCount })
 	if LocalPlayer then
-		task.defer(sendToolSync)
+		task.defer(function() if type(sendToolSync) == "function" then sendToolSync() end end)
 		sendJson({
 			type = "client_avatar",
 			userId = LocalPlayer.UserId,
