@@ -6,6 +6,7 @@ local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
 local Lighting = game:GetService("Lighting")
+local MaterialService = game:GetService("MaterialService")
 local RunService = game:GetService("RunService")
 
 local LocalPlayer = Players.LocalPlayer
@@ -1148,7 +1149,15 @@ local function serializeInstance(inst)
 
 		trackDynamicPart(inst)
 	elseif inst:IsA("Decal") or inst:IsA("Texture") then
-		data.tx = inst.Texture
+		local tex = inst.Texture
+		if not tex or tex == "" then
+			local tc = safeGet(inst, "TextureContent") or safeGet(inst, "ColorMapContent")
+			if tc then
+				local uri = safeGet(tc, "Uri")
+				if type(uri) == "string" and uri ~= "" then tex = uri end
+			end
+		end
+		data.tx = tex or ""
 		if inst.Face.Name ~= "Front" then
 			data.fa = inst.Face.Name
 		end
@@ -1554,6 +1563,15 @@ end
 local function serializeTerrainProps()
 	local t = Workspace.Terrain
 	if not t then return nil end
+	local matColors = {}
+	for _, mat in ipairs(Enum.Material:GetEnumItems()) do
+		local ok, col = pcall(function()
+			return t:GetMaterialColor(mat)
+		end)
+		if ok and typeof(col) == "Color3" then
+			matColors[mat.Name] = serializeColor(col)
+		end
+	end
 	local props = {
 		waterColor = serializeColor(t.WaterColor),
 		waterReflectance = round3(t.WaterReflectance),
@@ -1561,8 +1579,65 @@ local function serializeTerrainProps()
 		waterWaveSize = round3(t.WaterWaveSize),
 		waterWaveSpeed = round3(t.WaterWaveSpeed),
 		decoration = safeGet(t, "Decoration"),
+		materialColors = matColors,
 	}
 	return props
+end
+
+local function serializeWorkspaceProps()
+	local props = {
+		gravity = round3(Workspace.Gravity),
+	}
+	local fpdh = safeGet(Workspace, "FallenPartsDestroyHeight")
+	if type(fpdh) == "number" and fpdh == fpdh then
+		props.fallenPartsDestroyHeight = round3(fpdh)
+	end
+	local ad = safeGet(Workspace, "AirDensity")
+	if type(ad) == "number" then
+		props.airDensity = round3(ad)
+	end
+	local gw = safeGet(Workspace, "GlobalWind")
+	if typeof(gw) == "Vector3" then
+		props.globalWind = serializeVector3(gw)
+	end
+	return props
+end
+
+local function serializeMaterialService()
+	local out = {
+		use2022 = safeGet(MaterialService, "Use2022Materials"),
+		overrides = {},
+		variants = {},
+	}
+	for _, mat in ipairs(Enum.Material:GetEnumItems()) do
+		local ok, ov = pcall(function()
+			return MaterialService:GetBaseMaterialOverride(mat)
+		end)
+		if ok and type(ov) == "string" and ov ~= "" then
+			out.overrides[mat.Name] = ov
+		end
+	end
+	for _, child in ipairs(MaterialService:GetDescendants()) do
+		if child:IsA("MaterialVariant") then
+			local v = {
+				name = child.Name,
+				baseMaterial = child.BaseMaterial.Name,
+				studsPerTile = round3(child.StudsPerTile),
+			}
+			local mp = safeGet(child, "MaterialPattern")
+			if mp then v.materialPattern = mp.Name end
+			local cm = safeGet(child, "ColorMap")
+			local nm = safeGet(child, "NormalMap")
+			local mm = safeGet(child, "MetalnessMap")
+			local rm = safeGet(child, "RoughnessMap")
+			if type(cm) == "string" and cm ~= "" then v.colorMap = cm end
+			if type(nm) == "string" and nm ~= "" then v.normalMap = nm end
+			if type(mm) == "string" and mm ~= "" then v.metalnessMap = mm end
+			if type(rm) == "string" and rm ~= "" then v.roughnessMap = rm end
+			table.insert(out.variants, v)
+		end
+	end
+	return out
 end
 
 local function serializeClouds()
@@ -1968,6 +2043,8 @@ local function streamFullSnapshot()
 			displayName = LocalPlayer.DisplayName,
 		})
 	end
+	sendJson({ type = "workspace_props", props = serializeWorkspaceProps() })
+	sendJson({ type = "material_service_update", data = serializeMaterialService() })
 	sendJson({ type = "lighting_update", lighting = serializeLighting() })
 	sendJson({ type = "lighting_children_update", items = serializeLightingChildren() })
 
@@ -2600,6 +2677,16 @@ local function clearConnections()
 end
 
 local function hookLiveStreaming()
+	for _, wprop in ipairs({ "Gravity", "FallenPartsDestroyHeight", "AirDensity", "GlobalWind" }) do
+		local okSig, sig = pcall(function() return Workspace:GetPropertyChangedSignal(wprop) end)
+		if okSig and sig then
+			table.insert(connections, sig:Connect(function()
+				if activeSocket then
+					sendJson({ type = "workspace_props", props = serializeWorkspaceProps() })
+				end
+			end))
+		end
+	end
 	table.insert(connections, Workspace.DescendantAdded:Connect(function(inst)
 		if not running or not activeSocket then
 			return
