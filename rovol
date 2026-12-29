@@ -1808,6 +1808,7 @@ local function streamFullSnapshot()
 	end
 
 	sendJson({ type = "world_snapshot_end", total = totalCount })
+	if type(sendToolSync) == "function" then task.defer(sendToolSync) end
 	print(string.format("[RoVolution Client] World snapshot complete (%d instances).", totalCount))
 
 	-- Stream Terrain voxels asynchronously right after the geometry is built.
@@ -1992,9 +1993,12 @@ sendToolSync = function()
 	if not running or not activeSocket or not LocalPlayer then return end
 	local list = {}
 	table.clear(toolById)
+	local containers = {}
 	local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
 	local char = LocalPlayer.Character
-	for _, container in ipairs({ bp, char }) do
+	if bp then table.insert(containers, bp) end
+	if char then table.insert(containers, char) end
+	for _, container in ipairs(containers) do
 		if container then
 			for _, child in ipairs(container:GetChildren()) do
 				if child:IsA("Tool") then
@@ -2012,6 +2016,7 @@ sendToolSync = function()
 			end
 		end
 	end
+	print(string.format("[RoVolution Client] Syncing %d tools to Studio", #list))
 	sendJson({ type = "tool_sync", tools = list })
 end
 
