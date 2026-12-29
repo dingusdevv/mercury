@@ -664,101 +664,68 @@ local function analyzeUnionShape(inst)
 		result = { kind = "wedge", axis = axis, su = su, sv = sv }
 	end
 
-	-- 3. Fallback: column-height scan along thin axis with greedy horizontal merging
+	-- 3. Fallback: ~1-stud column scan (up to 64x64) with 2D greedy rectangle merging
 	if not result then
-		local n = math.clamp(CONFIG.UNION_VOXEL_RES or 10, 4, 16)
-		local spanX, spanY, spanZ = hx * 2, hy * 2, hz * 2
-		local cellX = spanX / n
-		local cellZ = spanZ / n
-		local grid = {} -- [iz][ix] = { yMin, yMax } or false
-		local solidCount = 0
-
-		local function getThinCoord(localVec)
-			if axis == "X" then return localVec.X end
-			if axis == "Z" then return localVec.Z end
-			return localVec.Y
+		local function thin(pos)
+			local p = cf:PointToObjectSpace(pos)
+			if axis == "X" then return p.X elseif axis == "Z" then return p.Z end
+			return p.Y
 		end
+		local nx = math.clamp(math.ceil(hx * 2), 8, 64)
+		local nz = math.clamp(math.ceil(hz * 2), 8, 64)
+		local cellX, cellZ = hx * 2 / nx, hz * 2 / nz
+		local tol = math.max(0.05, hy * 0.08)
+		local grid, full = {}, true
 
-		for iz = 1, n do
+		for iz = 1, nz do
 			grid[iz] = {}
-			local lz = -hz + (iz - 0.5) * cellZ
-			for ix = 1, n do
-				local lx = -hx + (ix - 0.5) * cellX
-				local hTop = castDown(lx, lz)
-				if hTop then
-					local hBot = castUp(lx, lz)
-					local topLocal = getThinCoord(cf:PointToObjectSpace(hTop.Position))
-					local botLocal = hBot and getThinCoord(cf:PointToObjectSpace(hBot.Position)) or -hy
-					if topLocal < botLocal then
-						topLocal, botLocal = botLocal, topLocal
-					end
-					if (topLocal - botLocal) >= 0.05 then
-						grid[iz][ix] = { round2(botLocal), round2(topLocal) }
-						solidCount += 1
-					else
-						grid[iz][ix] = false
-					end
+			for ix = 1, nx do
+				local x, z = -hx + (ix - 0.5) * cellX, -hz + (iz - 0.5) * cellZ
+				local top = castDown(x, z)
+				local bottom = top and castUp(x, z)
+				local hi = top and thin(top.Position)
+				local lo = bottom and thin(bottom.Position) or -hy
+				if hi and hi - lo >= 0.05 then
+					grid[iz][ix] = { lo, hi }
+					if math.abs(lo + hy) > tol or math.abs(hi - hy) > tol then full = false end
 				else
-					grid[iz][ix] = false
+					full = false
 				end
 			end
 		end
 
-		local isFull = solidCount == n * n
-		if isFull then
-			local tol = math.max(0.15, spanY * 0.04)
-			for _, row in ipairs(grid) do
-				for _, s in ipairs(row) do
-					if math.abs(s[1] + hy) > tol or math.abs(s[2] - hy) > tol then
-						isFull = false
-					end
+		local boxes, used = {}, {}
+		for iz = 1, full and 0 or nz do
+			for ix = 1, nx do
+				local s = grid[iz][ix]
+				local function free(x, z)
+					local c = grid[z][x]
+					return c and not used[(z - 1) * nx + x]
+						and math.abs(c[1] - s[1]) <= tol and math.abs(c[2] - s[2]) <= tol
 				end
-			end
-		end
-
-		-- Only emit voxel boxes if the union is NOT just a solid full bounding box
-		if solidCount > 0 and not isFull then
-			local boxes = {}
-			local eps = math.max(0.15, spanY * 0.04)
-			for iz = 1, n do
-				local ix = 1
-				while ix <= n do
-					local span = grid[iz][ix]
-					if span then
-						local runEnd = ix
-						while runEnd < n do
-							local nxt = grid[iz][runEnd + 1]
-							if nxt and math.abs(nxt[1] - span[1]) <= eps and math.abs(nxt[2] - span[2]) <= eps then
-								runEnd += 1
-							else
-								break
-							end
+				if s and free(ix, iz) then
+					local x2, z2 = ix, iz
+					while x2 < nx and free(x2 + 1, iz) do x2 += 1 end
+					while z2 < nz do
+						local fits = true
+						for x = ix, x2 do
+							if not free(x, z2 + 1) then fits = false break end
 						end
-						local runCount = runEnd - ix + 1
-						local bx = -hx + ((ix - 1) + runCount * 0.5) * cellX
-						local bz = -hz + (iz - 0.5) * cellZ
-						local by = (span[1] + span[2]) * 0.5
-						local sx = runCount * cellX
-						local sy = math.max(0.05, span[2] - span[1])
-						local sz = cellZ
-						local posV = toAxisLocal(bx, by, bz)
-						local sizV = toAxisLocal(sx, sy, sz)
-						boxes[#boxes + 1] = {
-							round2(posV.X), round2(posV.Y), round2(posV.Z),
-							round2(math.abs(sizV.X)), round2(math.abs(sizV.Y)), round2(math.abs(sizV.Z)),
-						}
-						ix = runEnd + 1
-					else
-						ix += 1
+						if not fits then break end
+						z2 += 1
 					end
+					for z = iz, z2 do
+						for x = ix, x2 do used[(z - 1) * nx + x] = true end
+					end
+					local pos = toAxisLocal(-hx + (ix - 1 + x2) / 2 * cellX, (s[1] + s[2]) / 2, -hz + (iz - 1 + z2) / 2 * cellZ)
+					local size = toAxisLocal((x2 - ix + 1) * cellX, s[2] - s[1], (z2 - iz + 1) * cellZ)
+					table.insert(boxes, { round3(pos.X), round3(pos.Y), round3(pos.Z), round3(size.X), round3(size.Y), round3(size.Z) })
 				end
 			end
-			if #boxes > 0 then
-				result = {
-					kind = "voxels",
-					boxes = boxes,
-				}
-			end
+		end
+
+		if #boxes > 0 then
+			result = { kind = "voxels", boxes = boxes }
 		end
 	end
 
