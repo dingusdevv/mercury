@@ -729,6 +729,57 @@ local function analyzeUnionShape(inst)
 		end
 	end
 
+	if result and (result.kind == "recess" or (result.kind == "hole" and result.axis == "Y")) then
+		local cx = result.x or (result.off and result.off[1]) or 0
+		local cz = result.z or (result.off and result.off[3]) or 0
+		local r, floorY = result.r, result.floor or -hy
+		local rise = math.max(2, (hy - floorY) / 16)
+		local found = {}
+
+		for i = 0, 359 do
+			local a = math.rad(i)
+			local dir = cf:VectorToWorldSpace(Vector3.new(math.cos(a), 0, math.sin(a)) * math.max(hx, hz) * 2)
+			for y = floorY + rise / 2, hy, rise do
+				local hit = Workspace:Raycast(cf:PointToWorldSpace(Vector3.new(cx, y, cz)), dir, params)
+				if hit and (hit.Position - cf:PointToWorldSpace(Vector3.new(cx, y, cz))).Magnitude > r + math.max(3, r * 0.03) then
+					found[i] = found[i] or {}
+					table.insert(found[i], cf:PointToObjectSpace(hit.Position))
+				end
+			end
+		end
+
+		local start = 0
+		while start < 359 and found[start] do start += 1 end
+
+		local niches, run = {}, {}
+		for n = 1, 360 do
+			local i = (start + n) % 360
+			if found[i] then
+				table.insert(run, i)
+			elseif #run > 0 then
+				local m = math.rad(run[1] + ((run[#run] - run[1]) % 360) / 2)
+				local dir, side = Vector3.new(math.cos(m), 0, math.sin(m)), Vector3.new(-math.sin(m), 0, math.cos(m))
+				local far, left, right, low, high = 0, math.huge, -math.huge, math.huge, -math.huge
+				for _, j in ipairs(run) do
+					for _, p in ipairs(found[j]) do
+						local q = p - Vector3.new(cx, 0, cz)
+						far = math.max(far, q:Dot(dir))
+						left, right = math.min(left, q:Dot(side)), math.max(right, q:Dot(side))
+						low, high = math.min(low, p.Y), math.max(high, p.Y)
+					end
+				end
+				local pad = r * math.rad(0.5)
+				low, high = math.max(floorY, low - rise / 2), math.min(hy + 1, high + rise / 2)
+				local near = r - 3
+				local pos = Vector3.new(cx, (low + high) / 2, cz) + dir * (near + far) / 2 + side * (left + right) / 2
+				table.insert(niches, { pos.X, pos.Y, pos.Z, far - near, high - low, right - left + pad * 2, m })
+				run = {}
+			end
+		end
+		result.niches = niches
+		print("niches", inst.Name, #niches)
+	end
+
 	if toggledQuery then
 		pcall(function() inst.CanQuery = prevCanQuery end)
 	end
