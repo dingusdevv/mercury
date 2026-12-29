@@ -6,7 +6,6 @@ local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
 local Lighting = game:GetService("Lighting")
-local CoreGui = game:GetService("CoreGui")
 local RunService = game:GetService("RunService")
 
 local LocalPlayer = Players.LocalPlayer
@@ -28,7 +27,6 @@ local CONFIG = {
 	RECONSTRUCT_UNIONS = true,       -- Raycast UnionOperations to recover holes, wedges, and cutouts
 	UNION_VOXEL_RES = 10,
 	STREAM_PLAYER_GUI = true,        -- Stream all LocalPlayer.PlayerGui (excludes CoreGui)
-	ALLOWED_COREGUI_FOLDER = "d5403896838cce5b917baa9e272e84d8f194878d815c4bba514128c0c4845f2a",             -- Column resolution for complex union fallback (4-10)           -- Stream Terrain water properties, Clouds, and voxels
 	TERRAIN_CHUNK_VOXELS = 32,       -- Voxels per chunk edge (multiple of 4; 32 = 128 studs)
 	TERRAIN_RADIUS_CHUNKS = 3,       -- Streams (2*R+1)^2 horizontal chunks around focus pos
 	TERRAIN_MIN_Y = -64,             -- Min terrain Y in studs (aligned to 4)
@@ -800,20 +798,11 @@ local function serializeInstance(inst)
 	end
 
 	local pgui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
-	local allowedCoreFolder = nil
-	pcall(function()
-		allowedCoreFolder = CoreGui:FindFirstChild(CONFIG.ALLOWED_COREGUI_FOLDER)
-	end)
-	local isUiTree = false
-	if pgui and inst:IsDescendantOf(pgui) then
-		isUiTree = true
-	elseif allowedCoreFolder and inst:IsDescendantOf(allowedCoreFolder) then
-		isUiTree = true
-	end
+	local isUiTree = (pgui and inst:IsDescendantOf(pgui)) or false
 
 	local parent = inst.Parent
 	local parentId = nil
-	while parent and parent ~= Workspace and parent ~= pgui and parent ~= CoreGui do
+	while parent and parent ~= Workspace and parent ~= pgui do
 		if isStreamableClass(parent) then
 			parentId = getOrCreateId(parent)
 			break
@@ -830,9 +819,6 @@ local function serializeInstance(inst)
 		data.p = parentId
 	elseif isUiTree then
 		data.root = "playergui"
-	end
-	if allowedCoreFolder and inst:IsDescendantOf(allowedCoreFolder) then
-		data.icf = true
 	end
 
 	if inst:IsA("BasePart") then
@@ -1743,7 +1729,7 @@ local function streamFullSnapshot()
 		if clouds then sendJson({ type = "clouds_update", clouds = clouds }) end
 	end
 
-	-- Stream PlayerGui + ONLY the explicitly allowlisted CoreGui folder
+	-- Stream PlayerGui (excludes CoreGui)
 	local uiItems = {}
 	if CONFIG.STREAM_PLAYER_GUI then
 		local pgui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
@@ -1755,39 +1741,6 @@ local function streamFullSnapshot()
 					if okS and s then uiItems[#uiItems + 1] = s end
 				end
 			end
-		end
-		local cgOk, cgErr = pcall(function()
-			local cgFolder = CoreGui:FindFirstChild(CONFIG.ALLOWED_COREGUI_FOLDER)
-			if not cgFolder then
-				warn("[RoVolution Client] CoreGui folder not found: " .. CONFIG.ALLOWED_COREGUI_FOLDER)
-				return
-			end
-			local cam = Workspace.CurrentCamera
-			local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
-			uiItems[#uiItems + 1] = {
-				id = getOrCreateId(cgFolder),
-				n = cgFolder.Name,
-				c = "Folder",
-				root = "playergui",
-				icfRoot = true,
-				vp = { math.floor(vp.X + 0.5), math.floor(vp.Y + 0.5) },
-			}
-			local cgCount = 0
-			for _, desc in ipairs(cgFolder:GetDescendants()) do
-				if not running or not activeSocket or myGen ~= snapshotGen then return end
-				if isStreamableClass(desc) then
-					local s = serializeInstance(desc)
-					if s then
-						s.icf = true
-						uiItems[#uiItems + 1] = s
-						cgCount += 1
-					end
-				end
-			end
-			print(string.format("[RoVolution Client] CoreGui folder streamed: %d items (%d direct children)", cgCount, #cgFolder:GetChildren()))
-		end)
-		if not cgOk then
-			warn("[RoVolution Client] CoreGui folder scan error:", tostring(cgErr))
 		end
 	end
 
@@ -2282,10 +2235,6 @@ local function hookLiveStreaming()
 		end
 		local pgui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
 		if pgui then hookUiRoot(pgui) end
-		pcall(function()
-			local cgFolder = CoreGui:FindFirstChild(CONFIG.ALLOWED_COREGUI_FOLDER)
-			if cgFolder then hookUiRoot(cgFolder) end
-		end)
 	end
 
 	table.insert(connections, Workspace.DescendantRemoving:Connect(function(inst)
@@ -2332,8 +2281,6 @@ local function hookLiveStreaming()
 			if addHead <= addTail then
 				local bContainers, bParts, bAttachments, bExtras, bUi = {}, {}, {}, {}, {}
 				local pgui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
-				local cgFolder = nil
-				pcall(function() cgFolder = CoreGui:FindFirstChild(CONFIG.ALLOWED_COREGUI_FOLDER) end)
 				while true do
 					local inst = popAdd()
 					if not inst then break end
@@ -2341,7 +2288,7 @@ local function hookLiveStreaming()
 						if inst.Parent and not isSkippedCharacter(inst) then
 							local serialized = serializeInstance(inst)
 							if serialized then
-								if (pgui and inst:IsDescendantOf(pgui)) or (cgFolder and inst:IsDescendantOf(cgFolder)) then
+								if pgui and inst:IsDescendantOf(pgui) then
 									bUi[#bUi + 1] = serialized
 								elseif inst:IsA("Model") or inst:IsA("Folder") or inst:IsA("Configuration") or inst:IsA("Tool") or inst:IsA("Accoutrement") then
 									bContainers[#bContainers + 1] = serialized
