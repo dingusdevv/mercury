@@ -2785,6 +2785,20 @@ end
 
 _G.RoVolutionStop = stop
 
+_G.RoVolutionSetSpin = function(enable)
+	enable = (enable == true)
+	if enable then
+		startClientSpin()
+	else
+		stopClientSpin()
+	end
+	sendJson({ type = "spin_request", enabled = enable })
+end
+
+_G.RoVolutionIsSpinning = function()
+	return spinActive
+end
+
 task.spawn(function()
 	while running do
 		local closedEvent = false
